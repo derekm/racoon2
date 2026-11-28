@@ -814,7 +814,16 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 				return error;
 			for (p = *al0; p; p = p->next) {
 				in_port_t *prt;
+				int pfam = p->a.ipaddr ? p->a.ipaddr->sa_family : AF_UNSPEC;
 				p->port = nport;
+				/* AS-01: family-specific prefix bound on each expanded
+				 * macro result, mirroring the numeric path */
+				if (prefstr &&
+				    prefixlen > (pfam == AF_INET6 ? 128 : 32)) {
+					rcs_free_addrlist(*al0);
+					*al0 = 0;
+					return EAI_FAIL;
+				}
 				p->prefixlen = prefixlen;
 
 				prt = rcs_getsaport(p->a.ipaddr);
@@ -847,8 +856,10 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 		rc_vfree(vaddr);
 
 	/* the caller expected the string is a macro */
-	if (flag == RCT_ADDR_MACRO)
+	if (flag == RCT_ADDR_MACRO) {
+		rc_free(addrstr);	/* AS-04: addrstr is still owned here */
 		return EAI_NONAME;
+	}
 
 	/* skip it if the string is likely to the numeric ip address */
 	memset(&hints, 0, sizeof(hints));
@@ -1211,6 +1222,28 @@ rcs_addrlist_cmp(struct rc_addrlist *a1, struct rc_addrlist *a2)
 		return 1;		/* there may be unmatched entry in a2 */
 
 	return 0;			/* all addrs match */
+}
+
+/*
+ * Is prefixlen a valid prefix for the family of sa?  0..32 for AF_INET,
+ * 0..128 for AF_INET6 (0 is "the family maximum" or IP_ANY in selector
+ * terms); anything else, a negative value or an unknown/NULL address is
+ * rejected.  Callers must check BEFORE narrowing to a uint8_t field.
+ * Returns 1 if valid, 0 if not.
+ */
+int
+rcs_prefixlen_ok(const struct sockaddr *sa, int prefixlen)
+{
+	if (sa == NULL || prefixlen < 0)
+		return 0;
+	switch (sa->sa_family) {
+	case AF_INET:
+		return prefixlen <= 32;
+	case AF_INET6:
+		return prefixlen <= 128;
+	default:
+		return 0;
+	}
 }
 
 /*
