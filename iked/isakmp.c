@@ -904,7 +904,11 @@ isakmp_frag_recv(struct ph1handle *iph1, rc_vchar_t *packet)
 			if (ctx->parts[j])
 				held += ctx->parts[j]->l;
 		}
-		if (held + data_len > ISAKMP_MAX_REASM) {
+		/* held already includes this fragment (parts[frag_no] was
+		 * allocated above with l = data_len), so compare held
+		 * directly — held + data_len would double-count and
+		 * reject a legitimate reassembly near the cap. */
+		if (held > ISAKMP_MAX_REASM) {
 			plog(PLOG_PROTOERR, PLOGLOC, NULL,
 			    "IKE fragment reassembly exceeds %d\n",
 			    ISAKMP_MAX_REASM);
@@ -990,6 +994,39 @@ isakmp_frag_purge(struct ph1handle *iph1)
 	}
 	iph1->frag_chain = NULL;
 }
+
+#ifdef IKEV1
+/* Incomplete IKEv1 fragment reassembly used to leave a ph1 in the
+ * global tree until a later fragment for the same SPI called
+ * isakmp_frag_expire(). A single fragment with a fresh cookie never
+ * comes back, so the handle and its chain lived until process exit.
+ * Count those half-open contexts and drop them on a timer. */
+static int isakmp_frag_half_open;
+
+void
+isakmp_frag_halfopen_disarm(struct ph1handle *iph1)
+{
+	if (iph1 == NULL || !iph1->frag_halfopen)
+		return;
+	iph1->frag_halfopen = 0;
+	if (isakmp_frag_half_open > 0)
+		isakmp_frag_half_open--;
+	if (iph1->frag_sce)
+		SCHED_KILL(iph1->frag_sce);
+}
+
+static void
+isakmp_frag_halfopen_expire(void *p)
+{
+	struct ph1handle *iph1 = p;
+
+	/* scheduler frees this entry after we return */
+	iph1->frag_sce = NULL;
+	isakmp_frag_halfopen_disarm(iph1);
+	remph1(iph1);
+	delph1(iph1);
+}
+#endif
 
 /*
  * isakmp packet handler
@@ -1169,6 +1206,7 @@ isakmp_handler(int so_isakmp)
 	}
 
 	/* Dispatch the packet to protocol handler by ISAKMP version */
+#ifdef IKEV1
 	if (ISAKMP_GETMAJORV(isakmp.v) == ISAKMP_MAJOR_VERSION &&
 	    buf->l >= sizeof(struct isakmp) &&
 	    ((struct isakmp *)buf->v)->np == ISAKMP_NPTYPE_FRAG) {
@@ -1189,7 +1227,6 @@ isakmp_handler(int so_isakmp)
 	    ((struct isakmp *)buf->v)->np == ISAKMP_NPTYPE_FRAG) {
 		isakmp_index_t *index = (isakmp_index_t *)&isakmp;
 		struct ph1handle *frag_iph1 = getph1byindex(index);
-		int frag_temp = 0;	/* frag_iph1 is a temporary context */
 		rc_vchar_t *reassembled;
 
 		if (frag_iph1 == NULL) {
@@ -1206,6 +1243,14 @@ isakmp_handler(int so_isakmp)
 				error = -1;
 				goto end;
 			}
+			if (isakmp_frag_half_open >= IKED_MAX_HALF_OPEN_SA) {
+				plog(PLOG_PROTOERR, PLOGLOC, 0,
+				     "IKE fragment half-open cap (%d)\n",
+				     IKED_MAX_HALF_OPEN_SA);
+				++isakmpstat.malformed_message;
+				error = -1;
+				goto end;
+			}
 
 			frag_iph1 = newph1();
 			if (frag_iph1 == NULL) {
@@ -1216,15 +1261,32 @@ isakmp_handler(int so_isakmp)
 				goto end;
 			}
 
-			frag_temp = 1;
 			frag_iph1->side = RESPONDER;
 			frag_iph1->etype = isakmp.etype;
 			frag_iph1->flags = isakmp.flags;
 			frag_iph1->status = PHASE1ST_START;
 			frag_iph1->rmconf = getrmconf((struct sockaddr *)&remote);
-			if (frag_iph1->rmconf != NULL)
-				frag_iph1->proposal =
-				    ikev1_conf_to_isakmpsa(frag_iph1->rmconf);
+			if (frag_iph1->rmconf == NULL) {
+				delph1(frag_iph1);
+				plog(PLOG_PROTOERR, PLOGLOC, 0,
+				     "IKE fragment from unconfigured peer %s\n",
+				     rcs_sa2str((struct sockaddr *)&remote));
+				++isakmpstat.malformed_message;
+				error = -1;
+				goto end;
+			}
+			/*
+			 * getrmconf() returns an owned deepcopy; delph1()
+			 * does not free rmconf or proposal. The fragment
+			 * path never reads either — it is only an existence
+			 * check for an acceptable peer — and after
+			 * reassembly ikev1_main re-creates its own handle
+			 * (and its own getrmconf/proposal) from the
+			 * reassembled message. Free the deepcopy now so it
+			 * is not orphaned on the success or expire path.
+			 */
+			rcf_free_remote(frag_iph1->rmconf);
+			frag_iph1->rmconf = NULL;
 
 			memcpy(&frag_iph1->index, index, sizeof(*index));
 
@@ -1252,6 +1314,16 @@ isakmp_handler(int so_isakmp)
 				error = -1;
 				goto end;
 			}
+			frag_iph1->frag_sce = sched_new(ISAKMP_FRAG_TIMEOUT,
+			    isakmp_frag_halfopen_expire, frag_iph1);
+			if (frag_iph1->frag_sce == NULL) {
+				remph1(frag_iph1);
+				delph1(frag_iph1);
+				error = -1;
+				goto end;
+			}
+			frag_iph1->frag_halfopen = 1;
+			isakmp_frag_half_open++;
 
 			plog(PLOG_DEBUG, PLOGLOC, 0,
 			     "created temporary IKE fragment "
@@ -1271,16 +1343,22 @@ isakmp_handler(int so_isakmp)
 		buf = reassembled;
 		memcpy(&isakmp, buf->v, sizeof(isakmp));
 
-		/* Only tear down the temporary context created above; a
-		 * live Phase 1 found by getph1byindex() (e.g. fragmented
-		 * MM5/MM6 with certificates) must survive reassembly --
-		 * delph1() does not unbind its ph2tree. */
-		if (frag_temp) {
+		/* Tear down the fragment reassembly context and let
+		 * ikev1_main re-create its own handle from the reassembled
+		 * message. Gate on frag_halfopen (persistent on the handle),
+		 * not on whether this packet created it: a later fragment
+		 * completing the exchange has frag_halfopen == 1 too. A live
+		 * Phase 1 found by getph1byindex() (e.g. fragmented MM5/MM6
+		 * with certificates) has frag_halfopen == 0 and must survive
+		 * -- delph1() does not unbind its ph2tree. delph1() disarms
+		 * the half-open timer, so the cap is restored exactly once. */
+		if (frag_iph1->frag_halfopen) {
 			remph1(frag_iph1);
 			delph1(frag_iph1);
 		}
 		frag_iph1 = NULL;
 	}
+#endif
 	switch (ISAKMP_GETMAJORV(isakmp.v)) {
 #ifdef IKEV1
 	case ISAKMP_MAJOR_VERSION:
