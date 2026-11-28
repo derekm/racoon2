@@ -3717,10 +3717,11 @@ rcf_fix_addresspool(struct rcf_addresspool **dst0)
 	rc_vchar_t	*end_str = 0;
 	int	start_af;
 	int	end_af;
-	struct rcf_address_pool_item	*r;
+	struct rcf_address_pool_item	*r = NULL;
 
 	new_head = 0;
 	new_tail = &new_head;
+	pool = NULL;
 
 	for (n = cf_lists->cf_addresspool_head; n; n = n->nexts) {
 		pool = rc_calloc(1, sizeof(struct rcf_addresspool));
@@ -3766,7 +3767,42 @@ rcf_fix_addresspool(struct rcf_addresspool **dst0)
 				}
 			}
 			r->af = start_af;
+			/* Reject a reversed (start > end) range explicitly rather
+			 * than silently producing an empty-but-confusing pool. */
+			if (memcmp(r->start, r->end,
+			    (start_af == AF_INET6) ? sizeof(struct in6_addr) :
+			    (start_af == AF_INET) ? sizeof(struct in_addr) : 0) > 0) {
+				plog(PLOG_CRITICAL, PLOGLOC, NULL,
+				     "addresspool range start is after end, line %d in %s\n",
+				     n->lineno, n->file);
+				goto err;
+			}
+			/* Reject overlapping same-family ranges within one
+			 * addresspool: every lease in a pool is checked only
+			 * against its own item, so two overlapping ranges in the
+			 * same allocation domain could otherwise mint a duplicate
+			 * address (AP-05). */
+			{
+				struct rcf_address_pool_item *o;
+				for (o = LIST_FIRST(&pool->pool_list); o;
+				     o = LIST_NEXT(o, link)) {
+					if (o->af != r->af)
+						continue;
+					if (memcmp(r->start, o->end,
+					    (r->af == AF_INET6) ? sizeof(struct in6_addr) :
+					    (r->af == AF_INET) ? sizeof(struct in_addr) : 0) <= 0 &&
+					    memcmp(o->start, r->end,
+					    (o->af == AF_INET6) ? sizeof(struct in6_addr) :
+					    (o->af == AF_INET) ? sizeof(struct in_addr) : 0) <= 0) {
+						plog(PLOG_CRITICAL, PLOGLOC, NULL,
+						     "addresspool ranges overlap, line %d in %s\n",
+						     n->lineno, n->file);
+						goto err;
+					}
+				}
+			}
 			LIST_INSERT_HEAD(&pool->pool_list, r, link);
+			r = NULL;	/* now owned by pool->pool_list */
 
 			rc_vfree(start_str);
 			rc_vfree(end_str);
@@ -3775,16 +3811,27 @@ rcf_fix_addresspool(struct rcf_addresspool **dst0)
 
 		*new_tail = pool;
 		new_tail = &pool->next;
+		pool = NULL;	/* now owned by new_head */
 	}
 
 	*dst0 = new_head;
 	return 0;
 
  err:
+	/* release everything built so far: the unlinked range item, the
+	 * pool being filled (its index and linked ranges) and every pool
+	 * already chained on new_head; *dst0 is left untouched. */
 	if (start_str)
 		rc_vfree(start_str);
 	if (end_str)
 		rc_vfree(end_str);
+	if (r)
+		rc_free(r);
+	if (pool) {
+		pool->next = NULL;
+		rcf_clean_addresspool_list(pool);
+	}
+	rcf_clean_addresspool_list(new_head);
 	return -1;
 }
 
