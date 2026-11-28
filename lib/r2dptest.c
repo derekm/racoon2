@@ -27,6 +27,11 @@ static uint64_t fwd_epoch = 0x1111;
 static struct r2dp_sa last;
 static unsigned last_type, nconns;
 static sem_t got;
+static uint32_t fwd_features;		/* HELLO_ACK features */
+#ifdef R2DP_FEAT_MIGRATE
+static struct r2dp_migrate last_mg;
+static int fwd_mg_status;
+#endif
 
 static void *
 fwd_thread(void *arg)
@@ -53,10 +58,24 @@ fwd_thread(void *arg)
 				a.max_msg = R2DP_MAX_MSG;
 				a.enc_caps[0] = a.enc_caps[1] = ~0u;
 				a.integ_caps[0] = ~0u;
+				a.features = __atomic_load_n(&fwd_features,
+				    __ATOMIC_ACQUIRE);
 				r2dp_send(c, R2DP_HELLO_ACK, m->h.seq, 0, 0,
 				    &a, sizeof(a), NULL, 0);
 				continue;
 			}
+#ifdef R2DP_FEAT_MIGRATE
+			if (m->h.type == R2DP_MIGRATE) {
+				memcpy(&last_mg, m->body, sizeof(last_mg));
+				last_type = m->h.type;
+				last_mg.moved = 2;
+				r2dp_send(c, R2DP_MIGRATE, m->h.seq,
+				    fwd_mg_status, R2DP_HF_NOKEYS, &last_mg,
+				    sizeof(last_mg), NULL, 0);
+				sem_post(&got);
+				continue;
+			}
+#endif
 			memcpy(&last, m->body, sizeof(last));
 			last_type = m->h.type;
 			r2dp_send(c, m->h.type, m->h.seq, 0, 0, &last,
@@ -189,6 +208,20 @@ main(void)
 	send_reqid(rcpfk_send_delete, so, &B, &A, 0, RCT_SATYPE_ESP, &dir);
 	CHECK(dir == 0, "SA_DEL leaves dir unset (lookup)");
 
+#ifdef R2DP_FEAT_MIGRATE
+	/* MIGRATE refused without the forwarder's R2DP_FEAT_MIGRATE */
+	{
+		struct rcpfk_msg rc;
+		fill(&rc, so, &A, &B, 0, RCT_SATYPE_ESP);
+		rc.sa2_src = (struct sockaddr *)&C;
+		rc.sa2_dst = (struct sockaddr *)&B;
+		CHECK(rcpfk_send_migrate(&rc) == -1 && rc.eno == EOPNOTSUPP,
+		    "migrate without R2DP_FEAT_MIGRATE -> EOPNOTSUPP");
+	}
+	/* the reconnect below picks up a forwarder that advertises it */
+	__atomic_store_n(&fwd_features, R2DP_FEAT_MIGRATE, __ATOMIC_RELEASE);
+#endif
+
 	/* reconnect, same epoch: transparent, same fd number */
 	drop_conn();
 	{
@@ -199,6 +232,52 @@ main(void)
 		CHECK(rc.so == so && __atomic_load_n(&nconns, __ATOMIC_ACQUIRE) == 2,
 		    "reconnected on the same fd number");
 	}
+
+#ifdef R2DP_FEAT_MIGRATE
+	/* MOBIKE move: synchronous, fields as iked set them */
+	{
+		struct rcpfk_msg rc;
+		struct sockaddr_in n = C;
+
+		/* the fake answers SA requests with a key-less body the shim
+		 * rejects; nothing above reads those replies, so drop them
+		 * before a request that does wait for its own */
+		{
+			struct pollfd pf = { .fd = so, .events = POLLIN };
+			char junk[R2DP_MAX_MSG];
+			while (poll(&pf, 1, 0) == 1 && read(so, junk, sizeof(junk)) > 0)
+				;
+		}
+		fill(&rc, so, &A, &B, 0, RCT_SATYPE_ESP);
+		n.sin_port = htons(4500);
+		rc.sa2_src = (struct sockaddr *)&n;
+		rc.sa2_dst = (struct sockaddr *)&B;
+		rc.dir = RCT_DIR_OUTBOUND;
+		rc.natt_type = UDP_ENCAP_ESPINUDP;
+		rc.natt_sport = htons(4500);
+		rc.natt_dport = htons(4501);
+		CHECK(rcpfk_send_migrate(&rc) == 0 && wait_got() &&
+		    last_type == R2DP_MIGRATE, "migrate: R2DP_MIGRATE sent, reply awaited");
+		CHECK(last_mg.proto == R2DP_PROTO_ESP && last_mg.mode == R2DP_MODE_TUNNEL &&
+		    last_mg.dir == R2DP_DIR_OUT && last_mg.natt_type == R2DP_NATT_ESPINUDP &&
+		    last_mg.natt_sport == htons(4500) && last_mg.natt_dport == htons(4501) &&
+		    !memcmp(last_mg.old_src.addr, &A.sin_addr, 4) &&
+		    !memcmp(last_mg.old_dst.addr, &B.sin_addr, 4) &&
+		    !memcmp(last_mg.new_src.addr, &C.sin_addr, 4) &&
+		    !memcmp(last_mg.new_dst.addr, &B.sin_addr, 4),
+		    "migrate: old/new endpoints, dir and NAT-T ports on the wire");
+		fwd_mg_status = ENOMEM;
+		fill(&rc, so, &A, &B, 0, RCT_SATYPE_ESP);
+		rc.sa2_src = (struct sockaddr *)&C;
+		rc.sa2_dst = (struct sockaddr *)&B;
+		CHECK(rcpfk_send_migrate(&rc) == -1 && rc.eno == ENOMEM && wait_got(),
+		    "migrate: forwarder refusal reaches the caller (nothing committed)");
+		fwd_mg_status = 0;
+		rc.sa2_dst = NULL;
+		CHECK(rcpfk_send_migrate(&rc) == -1 && rc.eno == EINVAL,
+		    "migrate: missing new endpoint -> EINVAL");
+	}
+#endif
 
 	/* reconnect, changed epoch: the daemon exits for resync */
 	{

@@ -675,11 +675,76 @@ int rcpfk_send_spddump(struct rcpfk_msg *rc)   { return send_sp(rc, R2DP_SP_DUMP
 /* No-ops / unsupported, mirroring the loopback backend where applicable. */
 int rcpfk_send_register(struct rcpfk_msg *rc)  { (void)rc; return 0; }	/* HELLO replaces it */
 int rcpfk_send_acquire(struct rcpfk_msg *rc)   { (void)rc; return 0; }	/* M4 */
+/*
+ * MOBIKE / NAT mapping move (RFC 4555, RFC 7296 2.23): R2DP_MIGRATE moves
+ * the SAs and tunnel policies with endpoints (sa_src, sa_dst) to (sa2_src,
+ * sa2_dst) in place -- same SPI, keys, sequence numbers and replay window --
+ * the way XFRM_MSG_MIGRATE does.  Synchronous, like the XFRM backend: the
+ * caller commits the IKE SA's new endpoints only if the forwarder really
+ * moved the data plane.  A forwarder that cannot (no R2DP_FEAT_MIGRATE in
+ * its HELLO_ACK: e.g. the P4 or kernel plane) is refused here with
+ * EOPNOTSUPP rather than half-moved.
+ */
 int
 rcpfk_send_migrate(struct rcpfk_msg *rc)
 {
-	km_seterror(rc, EOPNOTSUPP, "migrate not supported by r2dp");
+#ifdef R2DP_FEAT_MIGRATE
+	static uint32_t mg_seq;
+	struct r2dp_migrate mg;
+	int p, m;
+
+	if (!have_caps || !(caps.features & R2DP_FEAT_MIGRATE)) {
+		km_seterror(rc, EOPNOTSUPP,
+		    "forwarder does not support migrate (no R2DP_FEAT_MIGRATE)");
+		return -1;
+	}
+	if (!rc->sa_src || !rc->sa_dst || !rc->sa2_src || !rc->sa2_dst) {
+		km_seterror(rc, EINVAL, "migrate needs old and new endpoints");
+		return -1;
+	}
+	if ((p = proto_to_wire(rc->satype)) < 0 || p == R2DP_PROTO_IPCOMP) {
+		km_seterror(rc, EINVAL, "invalid satype=%d", rc->satype);
+		return -1;
+	}
+	if ((m = mode_to_wire(rc->samode)) < 0) {
+		km_seterror(rc, EINVAL, "invalid samode=%d", rc->samode);
+		return -1;
+	}
+	if (rc->natt_type && rc->natt_type != UDP_ENCAP_ESPINUDP) {
+		km_seterror(rc, EOPNOTSUPP, "unknown NAT-T encapsulation %d",
+		    rc->natt_type);
+		return -1;
+	}
+	memset(&mg, 0, sizeof(mg));
+	if (pack_addr(rc, &mg.old_src, rc->sa_src) ||
+	    pack_addr(rc, &mg.old_dst, rc->sa_dst) ||
+	    pack_addr(rc, &mg.new_src, rc->sa2_src) ||
+	    pack_addr(rc, &mg.new_dst, rc->sa2_dst))
+		return -1;
+	/* racoon2's reqid is 0 (a wildcard, as for XFRM); the SAs and SPs
+	 * carry the per-tunnel reqid derived at install, which the
+	 * forwarder matches by endpoints instead */
+	mg.reqid = rc->reqid;
+	{
+		int d = dir_to_wire(rc->dir);
+		mg.dir = d < 0 ? 0 : (uint8_t)d;	/* policies of any dir */
+	}
+	mg.proto = (uint8_t)p;
+	mg.mode = (uint8_t)m;
+	if (rc->natt_type) {
+		mg.natt_type = R2DP_NATT_ESPINUDP;
+		mg.natt_sport = rc->natt_sport;
+		mg.natt_dport = rc->natt_dport;
+	}
+	rc->seq = 0x4d470000u | (++mg_seq & 0xffffu);	/* "MG" */
+	if (km_send(rc, R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0))
+		return -1;
+	rc->flags |= PFK_FLAG_WAITREPLY;
+	return rcpfk_handler(rc) == 0 ? 0 : -1;
+#else
+	km_seterror(rc, EOPNOTSUPP, "migrate not supported by this libr2dp");
 	return -1;
+#endif
 }
 
 /* -------------------------------------------------------------- receive */
