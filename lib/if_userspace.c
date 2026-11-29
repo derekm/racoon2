@@ -54,7 +54,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "if_pfkeyv2.h"
+#include "racoon.h"	/* includes if_pfkeyv2.h, rc_type.h, plog.h */
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -81,6 +81,8 @@ uint32_t rc_spirange_max = 0x0fffffff;
 static struct rcpfk_cb *cb;
 static int reply_fd = -1;
 static int dp_fd = -1;
+static int dp_required;		/* HUS-01: RACOON2_DATAPLANE_REQUIRED=1 */
+static int dp_failing;		/* best-effort mirror: failure episode */
 /* SPIs handed out and not yet deleted, so a random pick never repeats a
  * live one (bounded: a loopback stub, not a dataplane) */
 #define US_SPI_LIVE_MAX	4096
@@ -217,6 +219,24 @@ us_pack(char *buf, size_t buflen, uint32_t type, struct rcpfk_msg *rc)
 	return (int)need;
 }
 
+/*
+ * HUS-01 delivery contract.  Success means the record was queued on the
+ * loopback socketpair that drives iked's own callbacks; it never means a
+ * consumer accepted or installed it (the R2DP mirror has no reply).
+ *  - Default (best-effort mirror): the loopback completion is queued
+ *    first, then the record is mirrored to RACOON2_DATAPLANE_SOCK if
+ *    configured.  A mirror failure does not fail the operation; it is
+ *    logged once per failure episode (and again after a success), so a
+ *    missing consumer is visible but cannot wedge negotiation.
+ *  - RACOON2_DATAPLANE_REQUIRED=1 (opt-in, needs RACOON2_DATAPLANE_SOCK):
+ *    the record goes to the consumer FIRST; if that send fails the
+ *    operation fails with the send's errno and no loopback completion is
+ *    queued, so iked never reports an SA/SPD change the consumer did not
+ *    at least receive.  Delivery is still not acceptance: a consumer that
+ *    rejects a record must reconcile on its side (there is no ack
+ *    channel).  DELETE follows the same rule; a failed DELETE leaves the
+ *    SPI reserved (rcpfk_send_delete only forgets it on success).
+ */
 static int
 us_post(struct rcpfk_msg *rc, uint32_t type)
 {
@@ -226,12 +246,30 @@ us_post(struct rcpfk_msg *rc, uint32_t type)
 	n = us_pack(buf, sizeof(buf), type, rc);
 	if (n < 0)
 		return -1;	/* us_pack set the precise cause */
+	errno = 0;
+	if (dp_required && dp_fd >= 0 &&
+	    write(dp_fd, buf, (size_t)n) != n) {
+		us_seterror(rc, errno ? errno : EIO,
+		    "dataplane write (required): %s", strerror(errno));
+		return -1;
+	}
 	if (reply_fd >= 0 && write(reply_fd, buf, (size_t)n) != n) {
 		us_seterror(rc, errno, "loopback write: %s", strerror(errno));
 		return -1;
 	}
-	if (dp_fd >= 0)
-		(void)write(dp_fd, buf, (size_t)n);
+	if (!dp_required && dp_fd >= 0) {
+		if (write(dp_fd, buf, (size_t)n) != n) {
+			if (!dp_failing)
+				plog(PLOG_INTWARN, PLOGLOC, NULL,
+				    "dataplane mirror write failed: %s "
+				    "(best effort; set "
+				    "RACOON2_DATAPLANE_REQUIRED=1 to fail "
+				    "the operation instead)\n",
+				    strerror(errno));
+			dp_failing = 1;
+		} else
+			dp_failing = 0;
+	}
 	return 0;
 }
 
@@ -252,9 +290,18 @@ us_open_dataplane(struct rcpfk_msg *rc)
 	char dir[sizeof(un.sun_path)], *slash;
 	int fd;
 
+	path = getenv("RACOON2_DATAPLANE_REQUIRED");
+	dp_required = (path != NULL && strcmp(path, "1") == 0);
+	dp_failing = 0;
 	path = getenv("RACOON2_DATAPLANE_SOCK");
-	if (path == NULL || *path == '\0')
+	if (path == NULL || *path == '\0') {
+		if (dp_required) {
+			us_seterror(rc, EINVAL, "RACOON2_DATAPLANE_REQUIRED=1 "
+			    "but RACOON2_DATAPLANE_SOCK is not set");
+			return -1;
+		}
 		return 0;
+	}
 	if (strlen(path) >= sizeof(un.sun_path)) {
 		us_seterror(rc, ENAMETOOLONG, "RACOON2_DATAPLANE_SOCK too long");
 		return -1;
@@ -539,18 +586,62 @@ rcpfk_send_migrate(struct rcpfk_msg *rc)
 	return -1;
 }
 
+/*
+ * HUS-02: these answer "can this backend carry the algorithm", not "does
+ * the consumer implement it": R2DP has no capability discovery, so a
+ * consumer must refuse records it cannot program (and, with
+ * RACOON2_DATAPLANE_REQUIRED, iked at least knows delivery happened).
+ * Unknown or non-ESP/AH type ids are refused.  Deprecation policy is
+ * enforced at config/negotiation time independently of this answer.
+ */
 int
 rcpfk_supported_auth(int algtype)
 {
-	(void)algtype;
-	return 1;
+	switch (algtype) {
+	case RCT_ALG_NON_AUTH:
+	case RCT_ALG_HMAC_MD5:
+	case RCT_ALG_HMAC_SHA1:
+	case RCT_ALG_HMAC_SHA2_256:
+	case RCT_ALG_HMAC_SHA2_384:
+	case RCT_ALG_HMAC_SHA2_512:
+	case RCT_ALG_AES_XCBC:
+	case RCT_ALG_AES_CMAC:
+	case RCT_ALG_HMAC_RIPEMD160:
+	case RCT_ALG_KPDK_MD5:
+	case RCT_ALG_KPDK_SHA1:
+		return 1;
+	default:
+		return 0;
+	}
 }
 
 int
 rcpfk_supported_enc(int algtype)
 {
-	(void)algtype;
-	return 1;
+	switch (algtype) {
+	case RCT_ALG_DES_CBC:
+	case RCT_ALG_DES3_CBC:
+	case RCT_ALG_NULL_ENC:
+	case RCT_ALG_CAST128_CBC:
+	case RCT_ALG_BLOWFISH_CBC:
+	case RCT_ALG_RIJNDAEL_CBC:
+	case RCT_ALG_AES128_CBC:
+	case RCT_ALG_AES192_CBC:
+	case RCT_ALG_AES256_CBC:
+	case RCT_ALG_AES_CTR:
+	case RCT_ALG_AES_GCM:
+	case RCT_ALG_AES_GCM8:
+	case RCT_ALG_AES_GCM12:
+	case RCT_ALG_AES_GMAC:
+	case RCT_ALG_TWOFISH_CBC:
+	case RCT_ALG_CHACHA20_POLY1305:
+	case RCT_ALG_AES_CCM:
+	case RCT_ALG_AES_CCM8:
+	case RCT_ALG_AES_CCM16:
+		return 1;
+	default:
+		return 0;
+	}
 }
 
 int

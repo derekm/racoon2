@@ -61,6 +61,14 @@ icketest_LDADD = libracoon.la
 LOG_COMPILER = $(SHELL) $(srcdir)/sample-wrapper.sh
 AM_TESTS_ENVIRONMENT = R2_SAMPLE_CONF='$(abs_srcdir)/../samples/libsample.conf'; export R2_SAMPLE_CONF;
 kmtest_SOURCES = kmtest.c kmtest_backend.c
+# The backend logs mirror-failure episodes through plog (HUS-01); link the
+# logger and what it needs without pulling a second backend in via
+# libracoon.la.
+US_BACKEND_DEPS = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
+	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
+	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
+	$(LTLIBOBJS) -lpcap -lpthread
+kmtest_LDADD = $(US_BACKEND_DEPS)
 # vmbuf_test exercises lib/vmbuf.c + lib/rbuf.c hardening (VB-01..VB-05):
 # length-wrap rejection, zero-size / empty-buffer semantics, rc_vmemcmp
 # sign across INT_MAX, rc_vmem2str scratch-OOM, scratch-ring rinse.
@@ -258,7 +266,7 @@ rc_netmacro_test_LDADD = vmbuf.lo rc_type.lo rc_str.lo if_spmd.lo \
 	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
 	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
-rc_netmacro_test_LDFLAGS = -Wl,--wrap=malloc
+rc_netmacro_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=getifaddrs
 
 # strl_fallback_test (HERMES_STRLCAT_FALLBACK CAT-01..03, STRLCPY_FALLBACK
 # SC-01/03) #includes lib/strlcat.c and lib/strlcpy.c under test-only names
@@ -315,6 +323,15 @@ rc_type_alias4_LDADD = $(rc_type_gcm_test_LDADD)
 rc_type_alias5_SOURCES = rc_type_alias_test.c
 rc_type_alias5_CPPFLAGS = $(AM_CPPFLAGS) -DALIAS_LEVEL=5
 rc_type_alias5_LDADD = $(rc_type_gcm_test_LDADD)
+
+# us_backend_test (HERMES_USERSPACE_BACKEND_TASKS HUS-01..03) #includes
+# if_userspace.c, so the userspace backend's delivery contract, capability
+# answers and EOPNOTSUPP operations are pinned in every build; the consumer
+# is a unix datagram socket in a private temp directory.
+TESTS += us_backend_test
+check_PROGRAMS += us_backend_test
+us_backend_test_SOURCES = us_backend_test.c
+us_backend_test_LDADD = $(US_BACKEND_DEPS)
 
 # rc_str_test pins the SX-04 rc_strex() budgets (Q6): the output budget
 # bounds the expanded string, not the sum over nested passes; growth and
