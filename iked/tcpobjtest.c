@@ -66,6 +66,38 @@ wait_done(struct tcp_stream *ts, int ms)
 	return -1;
 }
 
+/*
+ * connect() shim (-Wl,--wrap=connect): with g_sync_refuse set, wait for
+ * the outcome of a non-blocking connect inside connect() and return a
+ * refusal synchronously with SO_ERROR already consumed -- the FreeBSD
+ * timing where the loopback RST is processed before connect() returns.
+ */
+int __real_connect(int, const struct sockaddr *, socklen_t);
+static int g_sync_refuse, g_sync_refused;
+
+int __wrap_connect(int, const struct sockaddr *, socklen_t);
+int
+__wrap_connect(int fd, const struct sockaddr *sa, socklen_t len)
+{
+	int r = __real_connect(fd, sa, len);
+	struct pollfd p;
+	int err = 0;
+	socklen_t el = sizeof(err);
+
+	if (!g_sync_refuse || r == 0 || errno != EINPROGRESS)
+		return r;
+	p.fd = fd;
+	p.events = POLLOUT;
+	p.revents = 0;
+	if (poll(&p, 1, 3000) <= 0)
+		return r;
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err == 0)
+		return 0;
+	g_sync_refused++;
+	errno = err;
+	return -1;
+}
+
 static int
 fails = 0;
 #define CHECK(cond, why) do { if (!(cond)) { \
@@ -191,30 +223,58 @@ main(void)
 		      "recv: stream alive after short-IKE drop");
 	}
 
-	/* --- refused connect: poll writable/ERR, then SO_ERROR != 0 --- */
+	/* --- refused connect: poll writable/ERR, then connect_done reports
+	 * ECONNREFUSED -- in both kernel timings.  mode 0: the kernel's own
+	 * timing (normally EINPROGRESS, then SO_ERROR); mode 1: the connect()
+	 * shim waits for the RST and returns ECONNREFUSED synchronously with
+	 * SO_ERROR consumed, exactly what FreeBSD does when the loopback RST
+	 * wins the race (CI 46212203086 / 46164644663).  Repeated so the
+	 * natural-timing run samples the race too. --- */
 	{
-		struct sockaddr_in cr;
-		struct tcp_stream *c;
+		int mode, it;
 
-		memset(&cr, 0, sizeof(cr));
-		cr.sin_family = AF_INET;
-		cr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		cr.sin_port = htons(1);		/* nothing listening on port 1 */
-		c = tcp_stream_connect((struct sockaddr *)&cr, NULL, capture, NULL);
-		if (c == NULL)
-			printf("refused: tcp_stream_connect: %s\n",
-			    strerror(errno));
-		CHECK(c != NULL, "refused: stream created");
-		if (c) {
-			int wd = wait_done(c, 3000);
-			int werr = errno;
+		for (mode = 0; mode < 2; mode++) {
+			int bad_create = 0, bad_done = 0, sync_seen = 0;
 
-			printf("refused: connect_done=%d errno=%s\n", wd,
-			    wd != 0 ? strerror(werr) : "-");
-			errno = werr;
-			CHECK(wd != 0 && errno == ECONNREFUSED,
-			      "refused: connect_done reports ECONNREFUSED after ERR/HUP wake");
-			tcp_stream_free(c);
+			for (it = 0; it < 25; it++) {
+				struct sockaddr_in cr;
+				struct tcp_stream *c;
+				int wd, werr;
+
+				memset(&cr, 0, sizeof(cr));
+				cr.sin_family = AF_INET;
+				cr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				cr.sin_port = htons(1);	/* nothing listens on port 1 */
+				g_sync_refuse = mode;
+				g_sync_refused = 0;
+				c = tcp_stream_connect((struct sockaddr *)&cr,
+				    NULL, capture, NULL);
+				g_sync_refuse = 0;
+				sync_seen += g_sync_refused;
+				if (c == NULL) {
+					if (!bad_create++)
+						printf("refused[%d]: tcp_stream_connect: %s\n",
+						    mode, strerror(errno));
+					continue;
+				}
+				wd = wait_done(c, 3000);
+				werr = errno;
+				if (!(wd != 0 && werr == ECONNREFUSED)) {
+					if (!bad_done++)
+						printf("refused[%d]: connect_done=%d errno=%s\n",
+						    mode, wd, wd != 0 ? strerror(werr) : "-");
+				}
+				tcp_stream_free(c);
+			}
+			CHECK(bad_create == 0, mode ?
+			    "refused (synchronous ECONNREFUSED): stream created, 25/25" :
+			    "refused: stream created, 25/25");
+			CHECK(bad_done == 0, mode ?
+			    "refused (synchronous ECONNREFUSED): connect_done reports ECONNREFUSED, 25/25" :
+			    "refused: connect_done reports ECONNREFUSED after ERR/HUP wake, 25/25");
+			if (mode)
+				CHECK(sync_seen == 25,
+				    "refused (synchronous): the shim really refused inside connect(), 25/25");
 		}
 	}
 

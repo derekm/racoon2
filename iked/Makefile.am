@@ -208,6 +208,9 @@ TESTS += tcpobjtest
 check_PROGRAMS += tcpobjtest
 tcpobjtest_SOURCES = tcpobjtest.c ikev2_tcp_stream.c ikev2_tcp.c
 tcpobjtest_LDADD = $(LDADD)
+# --wrap=connect: the refused-connect check also runs with connect()
+# refusing synchronously (FreeBSD loopback RST timing), see tcpobjtest.c.
+tcpobjtest_LDFLAGS = -Wl,--wrap=connect
 
 # The TCP listener + stream registry (iked/ikev2_tcp_srv.c), driven like the
 # daemon loop (fdset -> select -> process): accepts queued connections,

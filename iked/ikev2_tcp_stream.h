@@ -54,6 +54,10 @@ struct tcp_stream {
 	int connecting;			/* outbound connect in flight (async):
 					   write()/flush() defer until
 					   tcp_stream_connect_done() clears it */
+	int connect_err;		/* refusal connect() reported synchronously
+					   (ECONNREFUSED/ECONNRESET); the kernel has
+					   consumed SO_ERROR, so connect_done reports
+					   this instead */
 	struct sockaddr_storage local;	/* our bound address */
 	struct sockaddr_storage remote;	/* peer address */
 	struct tcp_decap_state decap;	/* inbound de-framer */

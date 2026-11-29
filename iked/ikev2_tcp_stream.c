@@ -201,6 +201,7 @@ tcp_stream_connect(const struct sockaddr *remote, const struct sockaddr *local,
 {
 	int fd = -1;
 	int len;
+	int sync_err = 0;
 	struct tcp_stream *st;
 
 	len = sa_len(remote);
@@ -218,19 +219,41 @@ tcp_stream_connect(const struct sockaddr *remote, const struct sockaddr *local,
 		goto fail;
 	if (set_nonblock(fd) < 0)
 		goto fail;
-	if (connect(fd, remote, len) < 0 && errno != EINPROGRESS)
-		goto fail;
+	if (connect(fd, remote, len) < 0) {
+		/*
+		 * A non-blocking connect normally returns EINPROGRESS and the
+		 * refusal arrives later via SO_ERROR.  When the RST is
+		 * processed before connect() returns (loopback; seen
+		 * intermittently on FreeBSD 15.1 and 16.0-CURRENT CI), the
+		 * kernel returns ECONNREFUSED/ECONNRESET synchronously and
+		 * clears so_error.  Report it through the same connect path:
+		 * keep the stream connecting, remember the cause, and let
+		 * tcp_stream_connect_done() return it on the next write/ERR
+		 * wake (a disconnected socket polls writable/HUP at once).
+		 * Any other error is a local failure and fails here.
+		 */
+		if (errno == ECONNREFUSED || errno == ECONNRESET)
+			sync_err = errno;
+		else if (errno != EINPROGRESS)
+			goto fail;
+	}
 	/*
 	 * We originated the TCP connection: send the one-time "IKETCP"
 	 * prefix; our peer does not.
 	 */
 	st = stream_new(fd, remote, local, 0, dispatch, arg);
-	if (st != NULL)
+	if (st != NULL) {
 		st->connecting = 1;	/* connect in flight (may be async) */
+		st->connect_err = sync_err;
+	}
 	return st;
       fail:
-	if (fd >= 0)
+	if (fd >= 0) {
+		int e = errno;	/* callers log the cause from errno */
+
 		close(fd);
+		errno = e;
+	}
 	return NULL;
 }
 
@@ -245,6 +268,10 @@ tcp_stream_connect_done(struct tcp_stream *ts)
 	int err = 0;
 	socklen_t elen = sizeof(err);
 
+	if (ts->connect_err != 0) {	/* refused inside connect() */
+		errno = ts->connect_err;
+		return -1;
+	}
 	if (getsockopt(ts->fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0)
 		return -1;
 	if (err != 0) {
