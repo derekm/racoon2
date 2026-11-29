@@ -97,15 +97,46 @@ rc_make_pidfile(const char *filename)
 	 * unlink(SPMD_PID_FILE) from the signal handler, bypassing the
 	 * dev/ino safeguard below; that signal-handler path is not touched
 	 * here.) */
+	/*
+	 * PF-03 (HERMES_PIDFILE_SOURCE_NOTES): the run directory is trusted
+	 * (root-owned /var/run/racoon2, created 0700 by the install hook;
+	 * systemd RuntimeDirectory), but the pidfile itself must be a plain
+	 * file we own with no other names.  O_NOFOLLOW refuses a symlink,
+	 * O_NONBLOCK keeps a FIFO from blocking the open, and the fstat
+	 * checks below refuse anything that is not a regular file with one
+	 * link owned by our euid - before the ftruncate could clobber it.
+	 */
+	{
+		int oflags = O_WRONLY | O_CREAT | O_NONBLOCK;
 #ifdef O_CLOEXEC
-	if ((pidfile_fd = open(pidfile,
-	    O_WRONLY | O_CREAT | O_CLOEXEC, 0644)) == -1) {
-#else
-	if ((pidfile_fd = open(pidfile, O_WRONLY | O_CREAT, 0644)) == -1) {
+		oflags |= O_CLOEXEC;
 #endif
+#ifdef O_NOFOLLOW
+		oflags |= O_NOFOLLOW;
+#endif
+		pidfile_fd = open(pidfile, oflags, 0644);
+	}
+	if (pidfile_fd == -1) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "%s: open: %s\n", pidfile, strerror(errno));
 		goto fail;
+	}
+	{
+		struct stat sb;
+
+		if (fstat(pidfile_fd, &sb) == -1) {
+			plog(PLOG_INTERR, PLOGLOC, NULL,
+			    "%s: fstat: %s\n", pidfile, strerror(errno));
+			goto fail;
+		}
+		if (!S_ISREG(sb.st_mode) || sb.st_nlink != 1 ||
+		    sb.st_uid != geteuid()) {
+			plog(PLOG_INTERR, PLOGLOC, NULL,
+			    "%s: refusing pid file that is not a regular "
+			    "file with one link owned by uid %d\n",
+			    pidfile, (int)geteuid());
+			goto fail;
+		}
 	}
 #ifndef O_CLOEXEC
 	/* portable fallback when O_CLOEXEC is not available at open */
@@ -199,11 +230,14 @@ rc_cleanup_pidfile(void)
 		return;
 	}
 
-	/* NB: race between stat() and unlink() */
+	/* NB: race between lstat() and unlink(); the dev/ino match only
+	 * guards against ordinary replacement, it is not atomic.  lstat
+	 * (PF-03): a path replaced by a symlink - even one pointing at our
+	 * file - is not ours and is left alone. */
 	if (fstat(pidfile_fd, &sb1) == -1)
 		plog(PLOG_INTWARN, PLOGLOC, NULL,
 		    "fstat PID file failed: %s\n", strerror(errno));
-	else if (stat(pidfile, &sb2) == -1)
+	else if (lstat(pidfile, &sb2) == -1)
 		plog(PLOG_INTWARN, PLOGLOC, NULL,
 		    "%s: stat: %s\n", pidfile, strerror(errno));
 	else if (sb1.st_dev != sb2.st_dev || sb1.st_ino != sb2.st_ino)

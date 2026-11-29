@@ -1,7 +1,8 @@
 /*
  * pidfile_test - unit (known-answer) regression harness for the lib/pidfile.c
  * hardening set (PF-01 reader, PF-02 writer, PF-04 oversize path, PF-05
- * CLOEXEC).  Mirrors lib/vmbuf_test.c: it links the real pidfile.lo and
+ * CLOEXEC, PF-03 file type, links and path replacement).  Mirrors
+ * lib/vmbuf_test.c: it links the real pidfile.lo and
  * interposes write()/open() via -Wl,--wrap so the production code under test
  * is exercised with the SAME source used in the suite.
  *
@@ -530,6 +531,103 @@ do_flockcheck(const char *path)
 	return r == 0 ? 0 : 1;
 }
 
+/* ---------- PF-03 file-type / link / replacement policy ---------- */
+
+static int
+exists_l(const char *p)
+{
+	struct stat sb;
+
+	return lstat(p, &sb) == 0;
+}
+
+static void
+run_pf03(const char *dir)
+{
+	char pid[512], sen[512], alt[512], buf[128], want[32];
+	struct stat sb;
+
+	snprintf(pid, sizeof(pid), "%s/pf03.pid", dir);
+	snprintf(sen, sizeof(sen), "%s/pf03.sentinel", dir);
+	snprintf(alt, sizeof(alt), "%s/pf03.moved", dir);
+	snprintf(want, sizeof(want), "%d\n", (int)getpid());
+	g_monitor_path = NULL;	/* earlier runs point it at their stack */
+	s_pidfile_fd = -1;
+	g_sim = SIM_NONE;
+	unlink(pid);
+	CHECK(write_file(sen, "SENTINEL\n") == 0);
+
+	/* symlink to a sentinel: refused, sentinel and link untouched */
+	CHECK(symlink(sen, pid) == 0);
+	CHECK(rc_make_pidfile(pid) == -1);
+	CHECK(file_contents(sen, buf, sizeof(buf)) == 0 &&
+	    strcmp(buf, "SENTINEL\n") == 0);
+	CHECK(lstat(pid, &sb) == 0 && S_ISLNK(sb.st_mode));
+	rc_cleanup_pidfile();		/* no state: must be a no-op */
+	CHECK(exists_l(pid) && exists_l(sen));
+	unlink(pid);
+
+	/* hard link to a sentinel: refused before ftruncate */
+	CHECK(link(sen, pid) == 0);
+	CHECK(rc_make_pidfile(pid) == -1);
+	CHECK(file_contents(sen, buf, sizeof(buf)) == 0 &&
+	    strcmp(buf, "SENTINEL\n") == 0);
+	unlink(pid);
+
+	/* FIFO: refused without blocking (alarm guards a hang) */
+	CHECK(mkfifo(pid, 0600) == 0);
+	alarm(5);
+	CHECK(rc_make_pidfile(pid) == -1);
+	alarm(0);
+	unlink(pid);
+
+	/* directory: refused */
+	CHECK(mkdir(pid, 0700) == 0);
+	CHECK(rc_make_pidfile(pid) == -1);
+	rmdir(pid);
+
+	/* preexisting regular file of ours: accepted, rewritten, removed */
+	CHECK(write_file(pid, "stale junk that is longer\n") == 0);
+	CHECK(rc_make_pidfile(pid) == 0);
+	CHECK(file_contents(pid, buf, sizeof(buf)) == 0 &&
+	    strcmp(buf, want) == 0);
+	rc_cleanup_pidfile();
+	CHECK(!exists_l(pid));
+
+	/* path replaced by another file before cleanup: left alone */
+	CHECK(rc_make_pidfile(pid) == 0);
+	CHECK(rename(pid, alt) == 0);
+	CHECK(write_file(pid, "OTHER\n") == 0);
+	rc_cleanup_pidfile();
+	CHECK(file_contents(pid, buf, sizeof(buf)) == 0 &&
+	    strcmp(buf, "OTHER\n") == 0);
+	unlink(pid);
+	unlink(alt);
+
+	/* path replaced by a symlink to our own file: the link is not ours */
+	CHECK(rc_make_pidfile(pid) == 0);
+	CHECK(rename(pid, alt) == 0);
+	CHECK(symlink(alt, pid) == 0);
+	rc_cleanup_pidfile();
+	CHECK(lstat(pid, &sb) == 0 && S_ISLNK(sb.st_mode));
+	CHECK(file_contents(alt, buf, sizeof(buf)) == 0 &&
+	    strcmp(buf, want) == 0);
+	unlink(pid);
+	unlink(alt);
+
+	/* a file owned by someone else (needs root to set up) */
+	if (geteuid() == 0) {
+		CHECK(write_file(pid, "theirs\n") == 0);
+		CHECK(chown(pid, 65534, 65534) == 0);
+		CHECK(rc_make_pidfile(pid) == -1);
+		CHECK(file_contents(pid, buf, sizeof(buf)) == 0 &&
+		    strcmp(buf, "theirs\n") == 0);
+		unlink(pid);
+	} else
+		printf("    (PF-03 foreign-owner case needs root; skipped)\n");
+	unlink(sen);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -556,6 +654,7 @@ main(int argc, char **argv)
 	run_pf02(dir);
 	run_pf04(dir);
 	run_pf05(dir);
+	run_pf03(dir);
 	printf("TOTAL checks=%d fails=%d\n", nchecks, nfails);
 
 	return nfails != 0 ? 1 : 0;
