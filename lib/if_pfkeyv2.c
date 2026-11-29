@@ -1852,6 +1852,22 @@ rcpfk_set_sadbsa(rc_vchar_t **msg, struct rcpfk_msg *rc, int spionly)
 		else
 			p->sadb_sa_encrypt = rct2pfk_enctype(rc->enctype);
 		p->sadb_sa_flags = rc->saflags;
+		/*
+		 * HERMES_PFKEY_ALGORITHM_MAPPINGS KM-04: a mapping of 0 means
+		 * "no PF_KEY id on this platform" (KM-01/KM-02).  Sent as is
+		 * it would read as SADB_AALG_NONE / SADB_EALG_NONE and could
+		 * install an SA without the integrity or confidentiality the
+		 * configuration asked for, so refuse instead.
+		 */
+		if ((rc->authtype != RCT_ALG_NON_AUTH && p->sadb_sa_auth == 0) ||
+		    (rc->satype != RCT_SATYPE_AH && rc->satype != RCT_SATYPE_IPCOMP &&
+		     p->sadb_sa_encrypt == 0)) {
+			*msg = buf;
+			rcpfk_seterror(rc, EINVAL,
+			    "algorithm has no PF_KEY id on this platform "
+			    "(auth %d, enc %d)", rc->authtype, rc->enctype);
+			return -1;
+		}
 	}
 
 	*msg = buf;
@@ -3710,6 +3726,10 @@ rcpfk_supported_auth(int algtype)
 	}
 #endif
 	type = rct2pfk_authtype(algtype);
+	/* KM-02/KM-04: 0 means "no PF_KEY id on this platform"; no rc
+	 * type legitimately maps to SADB_AALG_NONE, so never look it up */
+	if (type == 0)
+		return 0;
 	if (findsupportedalg(supported_map_auth, type) != NULL)
 		return 1;
 	return 0;
@@ -3721,6 +3741,10 @@ rcpfk_supported_enc(int algtype)
 	int type;
 
 	type = rct2pfk_enctype(algtype);
+	/* KM-01/KM-04: 0 is "unavailable" (no rc type maps to
+	 * SADB_EALG_NONE: null encryption is SADB_EALG_NULL) */
+	if (type == 0)
+		return 0;
 	if (findsupportedalg(supported_map_enc, type) != NULL)
 		return 1;
 	return 0;

@@ -178,15 +178,14 @@ rct2pfk_authtype(int type)
 		return SADB_X_AALG_AES_CMAC_96;
 #else
 	case RCT_ALG_AES_CMAC:
-		/* No pfkey AALG exists for AES-CMAC on FreeBSD/NetBSD:
-		   slot 10 is unallocated (9=XCBC, 11/12/13=GMAC) and the
-		   kernel's supported_aalgs[] never advertises it, so
-		   rcpfk_supported_auth() cleanly refuses with
-		   "not supported by kernel" instead of errx() killing
-		   iked at config-check.  If a future kernel allocates
-		   AES-CMAC as 10 and advertises it, findsupportedalg()
-		   matches and the expected-reject row turns red. */
-		return 10;
+		/* HERMES_PFKEY_ALGORITHM_MAPPINGS KM-02: no PF_KEY AALG id
+		   for AES-CMAC on FreeBSD/NetBSD.  Return 0 ("unavailable",
+		   the KM-01 convention) instead of guessing slot 10: a
+		   future kernel may give 10 to a different algorithm, and
+		   advertising that slot must not make CMAC "supported".
+		   rcpfk_supported_auth() refuses 0, so config-check still
+		   reports "not supported by kernel" instead of errx(). */
+		return 0;
 #endif
 	case RCT_ALG_KPDK_MD5:
 		return SADB_X_AALG_MD5;

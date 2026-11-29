@@ -286,6 +286,30 @@ rc_type_gcm_test_LDADD = vmbuf.lo rc_net.lo rc_str.lo if_spmd.lo \
 	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 
+# rc_type_alias_test (HERMES_PFKEY_ALGORITHM_MAPPINGS KM-02/KM-03) builds
+# rc_type.c five times against synthetic, distinguishable GCM/CCM/CMAC ids
+# with progressively fewer spellings defined, pinning which spelling wins
+# when several coexist and that a missing id maps to 0.
+RC_TYPE_ALIAS_SET = rc_type_alias1 rc_type_alias2 rc_type_alias3 \
+	rc_type_alias4 rc_type_alias5
+TESTS += $(RC_TYPE_ALIAS_SET)
+check_PROGRAMS += $(RC_TYPE_ALIAS_SET)
+rc_type_alias1_SOURCES = rc_type_alias_test.c
+rc_type_alias1_CPPFLAGS = $(AM_CPPFLAGS) -DALIAS_LEVEL=1
+rc_type_alias1_LDADD = $(rc_type_gcm_test_LDADD)
+rc_type_alias2_SOURCES = rc_type_alias_test.c
+rc_type_alias2_CPPFLAGS = $(AM_CPPFLAGS) -DALIAS_LEVEL=2
+rc_type_alias2_LDADD = $(rc_type_gcm_test_LDADD)
+rc_type_alias3_SOURCES = rc_type_alias_test.c
+rc_type_alias3_CPPFLAGS = $(AM_CPPFLAGS) -DALIAS_LEVEL=3
+rc_type_alias3_LDADD = $(rc_type_gcm_test_LDADD)
+rc_type_alias4_SOURCES = rc_type_alias_test.c
+rc_type_alias4_CPPFLAGS = $(AM_CPPFLAGS) -DALIAS_LEVEL=4
+rc_type_alias4_LDADD = $(rc_type_gcm_test_LDADD)
+rc_type_alias5_SOURCES = rc_type_alias_test.c
+rc_type_alias5_CPPFLAGS = $(AM_CPPFLAGS) -DALIAS_LEVEL=5
+rc_type_alias5_LDADD = $(rc_type_gcm_test_LDADD)
+
 # rc_str_test pins the SX-04 rc_strex() budgets (Q6): the output budget
 # bounds the expanded string, not the sum over nested passes; growth and
 # self cycles still fail.  $[ENV] getter only; plog wrapped to a no-op.

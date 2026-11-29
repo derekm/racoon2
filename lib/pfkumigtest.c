@@ -219,11 +219,92 @@ t_pol_rewrite(void)
 	CHECK(pfk_umig_pol_rewrite(m, &rc) == 0, "rewrote twice");
 }
 
+/*
+ * HERMES_PFKEY_ALGORITHM_MAPPINGS KM-02/KM-04: a type with no PF_KEY id
+ * maps to 0 and must be refused both by the capability check (even when
+ * the kernel advertises slot 0 or the old guessed CMAC slot 10) and by the
+ * SA builder (0 would read as SADB_AALG_NONE / SADB_EALG_NONE).
+ */
+static struct sadb_supported *
+mksup(const int *ids, int n)
+{
+	size_t l = sizeof(struct sadb_supported) + n * sizeof(struct sadb_alg);
+	struct sadb_supported *s = rc_calloc(1, l);
+	struct sadb_alg *a = (void *)(s + 1);
+	int i;
+
+	s->sadb_supported_len = PFKEY_UNIT64(l);
+	for (i = 0; i < n; i++)
+		a[i].sadb_alg_id = ids[i];
+	return s;
+}
+
+static int
+build_sa(int satype, int auth, int enc)
+{
+	struct rcpfk_msg rc;
+	rc_vchar_t *buf = rc_vmalloc(sizeof(struct sadb_msg));
+	int r;
+
+	memset(&rc, 0, sizeof(rc));
+	rc.satype = satype;
+	rc.authtype = auth;
+	rc.enctype = enc;
+	rc.spi = htonl(0x1234);
+	r = rcpfk_set_sadbsa(&buf, &rc, 0);
+	if (r != 0)
+		CHECK(rc.eno == EINVAL, "eno %d", rc.eno);
+	rc_vfree(buf);
+	return r;
+}
+
+static void
+t_unavailable_ids(void)
+{
+	static const int auth_ids[] = { 0, 10, SADB_X_AALG_SHA2_384 };
+	static const int enc_ids[] = { 0, SADB_X_EALG_AES };
+
+	supported_map_auth = mksup(auth_ids, 3);
+	supported_map_enc = mksup(enc_ids, 2);
+
+#ifndef SADB_X_AALG_AES_CMAC_96
+	CHECK(rct2pfk_authtype(RCT_ALG_AES_CMAC) == 0, "cmac id %d",
+	    rct2pfk_authtype(RCT_ALG_AES_CMAC));
+	CHECK(!rcpfk_supported_auth(RCT_ALG_AES_CMAC),
+	    "cmac accepted via slot 0/10");
+	CHECK(build_sa(RCT_SATYPE_ESP, RCT_ALG_AES_CMAC, RCT_ALG_AES128_CBC)
+	    == -1, "ESP SA built with no auth id");
+	CHECK(build_sa(RCT_SATYPE_AH, RCT_ALG_AES_CMAC, 0) == -1,
+	    "AH SA built with no auth id");
+#endif
+	CHECK(rcpfk_supported_auth(RCT_ALG_HMAC_SHA2_384), "sha384 refused");
+	CHECK(rcpfk_supported_enc(RCT_ALG_AES128_CBC), "aes128 refused");
+	CHECK(rcpfk_supported_enc(RCT_ALG_AES256_CBC), "aes256 refused");
+#ifndef SADB_X_EALG_AESGMAC
+	CHECK(rct2pfk_enctype(RCT_ALG_AES_GMAC) == 0, "gmac id");
+	CHECK(!rcpfk_supported_enc(RCT_ALG_AES_GMAC),
+	    "gmac accepted via slot 0");
+	CHECK(build_sa(RCT_SATYPE_ESP, RCT_ALG_NON_AUTH, RCT_ALG_AES_GMAC)
+	    == -1, "ESP SA built with no enc id");
+#endif
+	CHECK(build_sa(RCT_SATYPE_ESP, RCT_ALG_HMAC_SHA2_384,
+	    RCT_ALG_AES128_CBC) == 0, "valid ESP SA refused");
+	CHECK(build_sa(RCT_SATYPE_ESP, RCT_ALG_NON_AUTH, RCT_ALG_NULL_ENC)
+	    == 0, "null-enc ESP SA refused");
+	CHECK(build_sa(RCT_SATYPE_AH, RCT_ALG_HMAC_SHA2_384, 0) == 0,
+	    "valid AH SA refused");
+
+	rc_free(supported_map_auth);
+	rc_free(supported_map_enc);
+	supported_map_auth = supported_map_enc = NULL;
+}
+
 int
 main(void)
 {
 	t_mkadd_mkdel();
 	t_pol_rewrite();
+	t_unavailable_ids();
 	if (fails) {
 		printf("pfkumigtest: %d failure(s)\n", fails);
 		return 1;
