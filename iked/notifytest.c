@@ -1097,6 +1097,51 @@ main(int argc, char *argv[])
 		}
 	}
 
+	/*
+	 * HERMES_IKE_COOKIE_CONFIG Q4: a COOKIE notify whose data is not
+	 * 1..64 octets (RFC 7296 s3.10.1) is ignored: the first message is
+	 * left byte-for-byte unchanged and nothing is queued for
+	 * retransmission.
+	 */
+	{
+		static const int bad[] = { 0, 65, 200 };
+		unsigned bi;
+
+		for (bi = 0; bi < sizeof(bad) / sizeof(bad[0]); bi++) {
+			struct ikev2_sa sa;
+			struct ikev2_header *h;
+			rc_vchar_t *first, *orig;
+			uint8_t nb[sizeof(struct ikev2payl_notify) + 256];
+			struct ikev2payl_notify *cn = (struct ikev2payl_notify *)nb;
+			char what[96];
+
+			memset(&sa, 0, sizeof(sa));
+			first = rc_vmalloc(sizeof(*h) + 8);
+			memset(first->v, 0, first->l);
+			h = (struct ikev2_header *)first->v;
+			h->next_payload = IKEV2_PAYLOAD_SA;
+			put_uint32(&h->length, first->l);
+			orig = rc_vdup(first);
+			sa.my_first_message = first;
+
+			memset(nb, 0xa5, sizeof(nb));
+			set_payload_header(&cn->header, IKEV2_NO_NEXT_PAYLOAD,
+			    sizeof(*cn) + bad[bi]);
+			cn->nh.protocol_id = 0;
+			cn->nh.spi_size = 0;
+			put_uint16(&cn->nh.notify_message_type, IKEV2_COOKIE);
+			ikev2_retransmit_add_cookie(&sa, cn);
+			snprintf(what, sizeof(what), "COOKIE with %d data octets "
+			    "ignored (RFC 7296 s3.10.1 1..64)", bad[bi]);
+			ck(sa.my_first_message == first &&
+			   first->l == orig->l &&
+			   memcmp(first->v, orig->v, orig->l) == 0 &&
+			   sa.transmit_info.packet == NULL, what);
+			rc_vfree(first);
+			rc_vfree(orig);
+		}
+	}
+
 	if (fails) {
 		printf("notifytest: %d FAILURE(S)\n", fails);
 		return 1;

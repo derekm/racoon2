@@ -145,6 +145,23 @@ ikev2_retransmit_add_cookie(struct ikev2_sa *ike_sa,
 	struct ikev2_header *ikehdr;
 	struct ikev2_payload_header *first_payload;
 	size_t cookie_notify_len;
+	int clen;
+
+	/*
+	 * HERMES_IKE_COOKIE_CONFIG Q4 / RFC 7296 s3.10.1: "The data
+	 * associated with this notification MUST be between 1 and 64 octets
+	 * in length, inclusive."  The COOKIE response is unauthenticated, so
+	 * do not echo an empty or oversized blob (up to ~64 KiB) back into
+	 * our IKE_SA_INIT.  Retries stay bounded by the retransmit counter
+	 * (isakmp_force_retransmit counts them).
+	 */
+	clen = get_notify_data_len(notify);
+	if (clen < 1 || clen > 64) {
+		plog(PLOG_PROTOWARN, PLOGLOC, 0,
+		     "ignoring COOKIE notify with %d data octets "
+		     "(RFC 7296 s3.10.1: 1..64)\n", clen);
+		return;
+	}
 
 	packet = ike_sa->my_first_message;
 	ikehdr = (struct ikev2_header *)packet->v;
