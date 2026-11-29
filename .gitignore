@@ -21,6 +21,9 @@ compile
 depcomp
 install-sh
 missing
+# automake test-driver: lib/ and iked/ copies are tracked; these are generated
+/test-driver
+/spmd/test-driver
 ltmain.sh
 libtool
 .deps/
