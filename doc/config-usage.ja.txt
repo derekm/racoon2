@@ -496,7 +496,7 @@ o remote
 				そうでなければエラー。
 
 		random_pad_content (on|off) ;
-		padlen_random (on|off) ;
+		random_padlen (on|off) ;
 		max_padlen (number) ;
 			パディングに関して設定する
 

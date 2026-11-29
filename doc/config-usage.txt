@@ -659,10 +659,18 @@ remote
 		default is obey.
 
 	random_pad_content (on|off) ;
-	padlen_random (on|off) ;
+	random_padlen (on|off) ;
 	max_padlen (number) ;
 		They are valid in all KMP directives.
 		They define the padding.
+		Only IKEv2 implements random_padlen and max_padlen (IKEv1
+		warns that they are ignored); random_pad_content applies to
+		both.  max_padlen is in bytes, 0..255 (larger values are
+		clamped to 255 with a warning, negative values are refused).
+		With max_padlen 0, padding is minimal, or random up to 255
+		bytes when random_padlen is on.  The cipher's minimum padding is always
+		applied, and AEAD transforms send no padding.  See
+		iked-memo.txt for how the two settings combine.
 
 	max_retry_to_send (number) ;
 	interval_to_send (number) ;

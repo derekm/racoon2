@@ -187,6 +187,22 @@ v2remote modern 127.0.0.3 hmac_sha2_256 | sed 's/kmp_auth_method { psk; };/kmp_a
 check "ikev2 nonce_size 15 refused" fail "$C" \
     "remote modern ikev2 nonce size (15) is out of spec"
 
+# 2c. max_padlen range (HERMES_IKE_PADDING_CONFIG Q1/Q6)
+pad() { v2remote modern 127.0.0.3 hmac_sha2_256 | sed "s/kmp_auth_method { psk; };/kmp_auth_method { psk; }; random_padlen on; max_padlen $1;/"; }
+C=$T/v2-pad-neg.conf; base "$C"; pad -1 >> "$C"
+check "ikev2 max_padlen -1 refused" fail "$C" \
+    "remote modern ikev2 max_padlen (-1) must be 0..255 bytes"
+C=$T/v2-pad-300.conf; base "$C"; pad 300 >> "$C"
+check "ikev2 max_padlen 300 clamped with a warning" ok "$C" \
+    "remote modern ikev2 max_padlen (300) exceeds the 255-byte Pad Length field; 255 is used"
+for v in 0 255; do
+	C=$T/v2-pad-$v.conf; base "$C"; pad $v >> "$C"
+	check "ikev2 max_padlen $v accepted" ok "$C"
+	if grep -qF "max_padlen ($v)" "$T/out"; then
+		echo "FAIL ikev2 max_padlen $v: unexpected diagnostic"; fail=$((fail + 1))
+	fi
+done
+
 # 3. X.509-from-wire trust anchor must be explicit (cert_validate on needs
 #    ca_file XOR cert_trust_system on).
 if command -v openssl >/dev/null 2>&1; then

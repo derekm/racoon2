@@ -41,7 +41,7 @@ racoon2スペックに対して
 			相互接続性のためにデフォルトは obey
 
 
-‐padlen_random, max_padlen の動作はracoon1 とかえてあります
+‐random_padlen, max_padlen の動作はracoon1 とかえてあります
 	max_padlen == 0, random_padlen == false:	最小のパディング
 	max_padlen != 0, random_padlen == true:		0..max_padlenの乱数長
 	max_padlen == 0, random_padlen == true:		max_padlen = 255, random_padlen=trueと同じ

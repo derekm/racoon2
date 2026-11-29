@@ -45,7 +45,7 @@ Regarding the racoon2 specification
 			The default is obey for interoperability.
 
 
-- The behavior of padlen_random and max_padlen has been changed from racoon1
+- The behavior of random_padlen and max_padlen has been changed from racoon1
 	max_padlen == 0, random_padlen == false:	minimum padding
 	max_padlen != 0, random_padlen == true:		random length of 0..max_padlen
 	max_padlen == 0, random_padlen == true:		same as max_padlen = 255, random_padlen=true

@@ -6503,6 +6503,25 @@ ike_conf_check_ikev2(struct rcf_remote *rmconf, int *err, int *warn,
 	}
 
 	/*
+	 * HERMES_IKE_PADDING_CONFIG Q1/Q6: max_padlen is in bytes and caps
+	 * the SK padding (ikev2_encrypt); the Pad Length octet limits it to
+	 * 255, larger values are clamped there.  A negative value silently
+	 * disabled random_padlen (0 means "up to 255"), so refuse it.
+	 */
+	if (kmp->max_padlen < 0) {
+		++*err;
+		plog(PLOG_INTERR, PLOGLOC, 0,
+		     "remote %s ikev2 max_padlen (%d) must be 0..255 bytes\n",
+		     rm_index, kmp->max_padlen);
+	} else if (kmp->max_padlen > 255) {
+		++*warn;
+		plog(PLOG_INTWARN, PLOGLOC, 0,
+		     "remote %s ikev2 max_padlen (%d) exceeds the 255-byte "
+		     "Pad Length field; 255 is used\n",
+		     rm_index, kmp->max_padlen);
+	}
+
+	/*
 	 * HERMES_NONCE_CONFIG Q3: RFC 7296 s2.10 -- a nonce MUST be at
 	 * least half the key size of the negotiated PRF.  Any PRF listed
 	 * here may be the one negotiated, so warn (the config still loads;
