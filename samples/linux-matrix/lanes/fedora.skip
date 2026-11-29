@@ -2,5 +2,6 @@
 gate dpd   11-timer DPD ladder (~16 min) is box-only
 gate box   new rows are box-verified before CI admits them
 gate pfkey  Linux pfkey-backend rows run in the pfkey lane only
+gate charonv1 strongSwan >= 6.1 (Fedora 44 ships 6.1.0) has no IKEv1; ikev1-strongswan/ikev1-depr-clean/ikev1-depr-3des skipped only when libcharon proves it (run.sh charon_ikev1_absent)
 gate nsim  netdevsim ESP offload absent from this kernel build; skipped only on the printed refusal (run.sh nsim_offload_probe)
 gate xfrmmig Libreswan refuses mobike=yes without CONFIG_XFRM_MIGRATE; lwpeer-mobike-{i,r} skipped only on the kernel's ENOPROTOOPT (run.sh xfrm_migrate_absent)
