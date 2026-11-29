@@ -166,6 +166,16 @@ addresspool_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 addresspool_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free
 
+# memcmp_test checks lib/memcmp.c, the replacement configure selects when
+# AC_FUNC_MEMCMP rejects the system memcmp (HERMES_MEMCMP_FALLBACK_SELECTION
+# MC-01/02): compiled under a test-only name so libc/builtins cannot stand
+# in; unsigned ordering, NUL bytes, n boundaries, exact-size blocks (ASan),
+# and generated cases against a byte-wise oracle.
+TESTS += memcmp_test
+check_PROGRAMS += memcmp_test
+memcmp_test_SOURCES = memcmp_test.c
+memcmp_test_CFLAGS = $(AM_CFLAGS) -fno-builtin
+
 # plog_test exercises lib/plog.c (HERMES_LOGGING LG-01..06): exact headers
 # for every tag and the unknown-tag fallback (no read past ptab), header
 # release on every plogdump allocation failure, wrap-safe dump sizing,
