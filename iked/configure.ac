@@ -116,6 +116,14 @@ else
 	esac
 fi
 if test "${ikev2_ipsec_window_size+set}" = "set"; then
+	# REPLAY_WINDOW Q3: the value lands in a uint8_t (sadb_sa_replay);
+	# refuse anything that would truncate (256 -> 0 disables anti-replay).
+	case $ikev2_ipsec_window_size in
+	''|*[[!0-9]]*) AC_MSG_ERROR([--with-ipsec-window-size must be an integer 0..255]) ;;
+	esac
+	if test "$ikev2_ipsec_window_size" -gt 255; then
+		AC_MSG_ERROR([--with-ipsec-window-size must be 0..255 (got $ikev2_ipsec_window_size)])
+	fi
 	AC_DEFINE_UNQUOTED(IKEV2_IPSEC_WINDOW_SIZE, $ikev2_ipsec_window_size, [window size of IPsec SA created by IKEv2])
 fi
 

@@ -70,6 +70,20 @@ extern int ikev2_esp_tfc_padding_not_supported;
 #ifndef IKEV2_IPSEC_WINDOW_SIZE
 #define	IKEV2_IPSEC_WINDOW_SIZE	64
 #endif
+/*
+ * REPLAY_WINDOW_CONFIG_SOURCE_NOTES Q2/Q3/Q5: the value is build-time
+ * only (--with-ipsec-window-size, no config directive) and is passed
+ * unchanged as rcpfk_msg.wsize (uint8_t) -> sadb_sa_replay / XFRM
+ * replay_window.  The unit is the backend's: Linux XFRM and AF_KEY
+ * count packets; KAME-derived PF_KEY (FreeBSD/NetBSD) counts bytes of
+ * bitmap (x8 packets).  0 disables anti-replay on the non-ESN path; with
+ * ESN the XFRM backend substitutes 32 (it needs a replay-ESN state).
+ * Refuse a value the uint8_t field would silently truncate (256 -> 0
+ * would turn anti-replay off).
+ */
+#if IKEV2_IPSEC_WINDOW_SIZE < 0 || IKEV2_IPSEC_WINDOW_SIZE > 255
+#error "IKEV2_IPSEC_WINDOW_SIZE must be 0..255 (rcpfk_msg.wsize is uint8_t)"
+#endif
 
 extern int ikev2_ipsec_window_size;
 
