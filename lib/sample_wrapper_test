@@ -1,0 +1,94 @@
+#!/bin/sh
+# HERMES_SAMPLE_TEST_WRAPPER TW-01/TW-03 regression: drive sample-wrapper.sh
+# against argv-recording fixtures (no daemons, no real sample).
+#   TW-01: non-sample programs get their arguments byte-for-byte and in
+#          order (spaces, empty strings, shell metacharacters); a program
+#          named "sample" gets exactly the private config copy, then any
+#          extras.
+#   TW-03: missing program / unset or unreadable config exit 99 with a
+#          diagnostic; child status, including 77, passes through.
+w=${srcdir:-.}/sample-wrapper.sh
+[ -r "$w" ] || { echo "no $w"; exit 99; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/r2 tw.XXXXXX") || exit 99
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok() { echo "ok:   $1"; }
+bad() { echo "FAIL: $1"; fail=1; }
+
+# fixture: records argc and each argument (NUL-free) between markers,
+# copies the first argument's file when asked, exits with $TW_RC
+mkdir "$tmp/d i r"
+for n in rec sample; do
+	cat > "$tmp/d i r/$n" <<'F'
+#!/bin/sh
+out=$TW_OUT
+printf 'argc=%s\n' "$#" > "$out"
+for a in "$@"; do printf '<%s>\n' "$a" >> "$out"; done
+[ -n "$TW_COPY" ] && cat "$1" > "$TW_COPY"
+exit "${TW_RC:-0}"
+F
+	chmod +x "$tmp/d i r/$n"
+done
+printf 'conf with $x; `y` "z"\n' > "$tmp/c o n f"
+export R2_SAMPLE_CONF="$tmp/c o n f" TW_OUT="$tmp/out"
+
+# TW-01: non-sample argv unchanged
+TW_RC=0 sh "$w" "$tmp/d i r/rec" 'a b' '' '$(touch "'"$tmp"'/pwn")' ';*?' '-x' "$tmp/c o n f"
+rc=$?
+printf 'argc=6\n<a b>\n<>\n<$(touch "%s/pwn")>\n<;*?>\n<-x>\n<%s>\n' "$tmp" "$tmp/c o n f" > "$tmp/want"
+if [ $rc -eq 0 ] && cmp -s "$tmp/out" "$tmp/want" && [ ! -e "$tmp/pwn" ]; then
+	ok "non-sample argv byte-for-byte"
+else
+	bad "non-sample argv (rc=$rc)"; cat "$tmp/out"
+fi
+sh "$w" "$tmp/d i r/rec"
+if [ "$(cat "$tmp/out")" = "argc=0" ]; then ok "non-sample gets no injected config"
+else bad "non-sample got: $(cat "$tmp/out")"; fi
+
+# TW-01: sample gets the private copy first, extras after
+TW_COPY="$tmp/copy" sh "$w" "$tmp/d i r/sample" 'sel 1'
+rc=$?
+first=$(sed -n 2p "$tmp/out")
+if [ $rc -eq 0 ] && [ "$(sed -n 1p "$tmp/out")" = "argc=2" ] &&
+    [ "$(sed -n 3p "$tmp/out")" = "<sel 1>" ] &&
+    [ "$first" != "<$R2_SAMPLE_CONF>" ] &&
+    cmp -s "$tmp/copy" "$R2_SAMPLE_CONF"; then
+	ok "sample gets config copy + extras"
+else
+	bad "sample argv (rc=$rc)"; cat "$tmp/out"
+fi
+copy=${first#<}; copy=${copy%>}
+[ ! -e "$copy" ] && ok "private copy removed" || bad "copy left: $copy"
+TW_COPY= sh "$w" "$tmp/d i r/sample"
+[ "$(sed -n 1p "$tmp/out")" = "argc=1" ] && ok "sample alone: exactly one arg" ||
+    bad "sample alone: $(sed -n 1p "$tmp/out")"
+
+# TW-03: status passthrough
+for want in 1 3 77 99; do
+	TW_RC=$want sh "$w" "$tmp/d i r/rec"; rc=$?
+	[ $rc -eq $want ] && ok "non-sample rc $want" || bad "non-sample rc $rc != $want"
+	TW_RC=$want sh "$w" "$tmp/d i r/sample"; rc=$?
+	[ $rc -eq $want ] && ok "sample rc $want" || bad "sample rc $rc != $want"
+done
+
+# TW-03: setup failures are hard errors with a diagnostic
+chk99() {
+	name=$1; shift
+	"$@" > "$tmp/o" 2> "$tmp/e"; rc=$?
+	if [ $rc -eq 99 ] && grep -q "sample-wrapper:" "$tmp/e"; then ok "$name"
+	else bad "$name (rc=$rc: $(cat "$tmp/e"))"; fi
+}
+chk99 "no program" sh "$w"
+chk99 "empty program" sh "$w" ""
+chk99 "config unset" sh -c 'unset R2_SAMPLE_CONF; exec sh "$0" "$1"' "$w" "$tmp/d i r/sample"
+chk99 "config empty" env R2_SAMPLE_CONF= sh "$w" "$tmp/d i r/sample"
+chk99 "config missing" env R2_SAMPLE_CONF="$tmp/none" sh "$w" "$tmp/d i r/sample"
+chk99 "config is a dir" env R2_SAMPLE_CONF="$tmp" sh "$w" "$tmp/d i r/sample"
+# unset config does not matter for non-sample programs
+TW_RC=0 sh -c 'unset R2_SAMPLE_CONF; exec sh "$0" "$1" x' "$w" "$tmp/d i r/rec"; rc=$?
+[ $rc -eq 0 ] && ok "non-sample ignores config state" || bad "non-sample needs config (rc=$rc)"
+# a missing program is the shell's 126/127, never 0 or 77
+sh "$w" "$tmp/nonexistent" 2>/dev/null; rc=$?
+[ $rc -eq 127 ] || [ $rc -eq 126 ] && ok "missing program rc $rc" || bad "missing program rc $rc"
+
+exit $fail

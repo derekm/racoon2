@@ -7,8 +7,8 @@
  * rather than falling into the default errx(1) and exiting the daemon.
  * Unknown internal types still exit: checked in a forked child.
  * A second part checks the normal build's mapping is unchanged.
- * Extensionless test: the sample-wrapper LOG_COMPILER passes an
- * (ignored) sample config path.
+ * Extensionless test: the sample-wrapper LOG_COMPILER runs it
+ * with no arguments (TW-01).
  */
 #include "config.h"
 #include <sys/types.h>

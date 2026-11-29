@@ -1,8 +1,8 @@
 #!/bin/sh
 # HERMES_SAMPLE_CHECKER_LIFETIME SP-01/SP-02 regression (2026-11-28 pass).
 # Drives ./sample with private temporary configs; no daemons, no kernel
-# state.  Run by "make check" (the sample-wrapper LOG_COMPILER passes an
-# ignored config path as $1).
+# state.  Run by "make check" (the sample-wrapper LOG_COMPILER
+# runs it with no arguments, TW-01).
 #   SP-01: a nonexistent requested selector must exit 2 cleanly (the old
 #          code dereferenced an uninitialized selector pointer).
 #   SP-02a: address lookup hit, peer-ID lookup miss -> the old code freed

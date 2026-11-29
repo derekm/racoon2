@@ -46,6 +46,8 @@ TESTS = sample kmtest loginkat icketest
 # configs: missing selector exits 2; no double free on hit/miss sequences.
 TESTS += sample_lifetime_test
 EXTRA_DIST += sample_lifetime_test
+TESTS += sample_wrapper_test
+EXTRA_DIST += sample_wrapper_test sample-wrapper.sh
 check_PROGRAMS = sample kmtest loginkat icketest
 sample_SOURCES = sample.c
 sample_LDADD = libracoon.la
@@ -54,7 +56,8 @@ loginkat_LDADD = libracoon.la
 icketest_SOURCES = icketest.c
 icketest_LDADD = libracoon.la
 # Extensionless tests ignore per-test *_LOG_COMPILER; the wrapper passes
-# the config file to sample and is a no-op for kmtest / xfrmnatt (main).
+# the config file to sample only and execs every other test with its
+# arguments unchanged (TW-01).  sample_wrapper_test pins that contract.
 LOG_COMPILER = $(SHELL) $(srcdir)/sample-wrapper.sh
 AM_TESTS_ENVIRONMENT = R2_SAMPLE_CONF='$(abs_srcdir)/../samples/libsample.conf'; export R2_SAMPLE_CONF;
 kmtest_SOURCES = kmtest.c kmtest_backend.c
@@ -63,7 +66,7 @@ kmtest_SOURCES = kmtest.c kmtest_backend.c
 # sign across INT_MAX, rc_vmem2str scratch-OOM, scratch-ring rinse.
 # It needs no ADDKE and touches no kernel state, so it belongs in the
 # default check.  Extensionless test -> the sample-wrapper LOG_COMPILER
-# passes the (ignored) sample config path; main() ignores argv.
+# runs it with no arguments (TW-01); main() ignores argv.
 TESTS += vmbuf_test
 check_PROGRAMS += vmbuf_test
 vmbuf_test_SOURCES = vmbuf_test.c
@@ -125,7 +128,7 @@ endif
 # ADDKE and touches no kernel state; it links the real pidfile.lo and provides
 # its own plog/plog_location stubs plus -Wl,--wrap=write/--wrap=open fault
 # injection (same pattern as vmbuf_test).  Extensionless test -> the
-# sample-wrapper LOG_COMPILER passes the (ignored) sample config; main() runs
+# sample-wrapper LOG_COMPILER runs it with no arguments (TW-01); main() runs
 # its own probes (and re-execs itself in --flockcheck mode for the PF-05
 # fork+exec demonstration).
 TESTS += pidfile_test
@@ -156,7 +159,7 @@ safefile_test_LDADD = safefile.lo $(LTLIBOBJS)
 # (--wrap, same pattern as vmbuf_test); the exhaustion probes are bounded
 # with an alarm(5) so an unbounded wrap cannot hang the suite.  No kernel
 # state touched.  Extensionless test -> the sample-wrapper LOG_COMPILER
-# passes the (ignored) sample config; main() runs its own probes.
+# runs it with no arguments (TW-01); main() runs its own probes.
 TESTS += addresspool_test
 check_PROGRAMS += addresspool_test
 addresspool_test_SOURCES = addresspool_test.c
@@ -232,8 +235,8 @@ cfcopy_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
 # for both mask builders.  plog and plog_location are wrapped to no-ops so
 # the invalid-prefix path (which logs via the PLOGLOC macro before zeroing)
 # runs without a logging context.  No kernel or policy state is touched.
-# Extensionless test -> the sample-wrapper LOG_COMPILER passes the (ignored)
-# sample config; main() runs its probes.
+# Extensionless test -> the sample-wrapper LOG_COMPILER runs it
+# with no arguments (TW-01); main() runs its probes.
 TESTS += rc_net_test
 check_PROGRAMS += rc_net_test
 rc_net_test_SOURCES = rc_net_test.c
@@ -322,8 +325,8 @@ rc_str_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location
 # sd_listenfds_test pins SA-01/N4: strict LISTEN_PID/LISTEN_FDS decimal
 # parse (no whitespace, sign or trailing text; out-param untouched on
 # rejection) and rc_listenfds() end to end in a forked child per case.
-# Extensionless test -> the sample-wrapper LOG_COMPILER passes the (ignored)
-# sample config.
+# Extensionless test -> the sample-wrapper LOG_COMPILER runs it
+# with no arguments (TW-01).
 TESTS += sd_listenfds_test
 check_PROGRAMS += sd_listenfds_test
 sd_listenfds_test_SOURCES = sd_listenfds_test.c

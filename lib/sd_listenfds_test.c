@@ -5,8 +5,8 @@
  * rejection.  rc_listenfds(): end to end via LISTEN_PID/LISTEN_FDS in a
  * forked child per case (the result is cached per process).  No real
  * descriptors are inherited; fds 3.. only get FD_CLOEXEC set.
- * Extensionless test -> the sample-wrapper LOG_COMPILER passes an
- * (ignored) sample config.
+ * Extensionless test -> the sample-wrapper LOG_COMPILER runs it
+ * with no arguments (TW-01).
  */
 #include "config.h"
 #include <sys/types.h>

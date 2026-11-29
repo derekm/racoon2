@@ -21,8 +21,8 @@
  * The invalid-mask path logs via plog() before zeroing; plog needs a live
  * logging context, so plog is wrapped (--wrap=plog) to a no-op here, which
  * also keeps test output deterministic.  No kernel/policy state is touched.
- * Extensionless test: the sample-wrapper LOG_COMPILER passes an (ignored)
- * sample config; main() runs its own probes.
+ * Extensionless test: the sample-wrapper LOG_COMPILER runs it
+ * with no arguments (TW-01); main() runs its own probes.
  */
 #include "config.h"
 #include <stdio.h>

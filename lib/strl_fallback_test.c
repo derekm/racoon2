@@ -7,8 +7,8 @@
  * source under a test-only name so it can never resolve libc's copy.
  * Exact-capacity destinations end at an inaccessible guard page, so
  * any read at dst[siz] faults (with or without a sanitizer).
- * Extensionless test: the sample-wrapper LOG_COMPILER passes an
- * (ignored) sample config path.
+ * Extensionless test: the sample-wrapper LOG_COMPILER runs it
+ * with no arguments (TW-01).
  */
 #include "config.h"
 #include <stdio.h>

@@ -23,4 +23,4 @@ install-exec-hook:
 	$(INSTALL) -d -m 700 $(DESTDIR)$(sysconfdir)/psk
 	$(INSTALL) -d -m 700 $(DESTDIR)$(sysconfdir)/cert
 
-EXTRA_DIST = upnp_portmap.py linux-matrix netbsd-ci roadwarrior
+EXTRA_DIST = upnp_portmap.py linux-matrix netbsd-ci roadwarrior libsample.conf

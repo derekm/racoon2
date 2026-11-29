@@ -8,8 +8,8 @@
  *   - a growth cycle (A = $[A]$[A]) and a non-growing self-reference
  *     (B = $[B]) both fail with -1 and leave *dst untouched;
  *   - undefined name -> -3, unbalanced -> -2, plain text unchanged.
- * Extensionless test -> the sample-wrapper LOG_COMPILER passes an
- * (ignored) sample config.
+ * Extensionless test -> the sample-wrapper LOG_COMPILER runs it
+ * with no arguments (TW-01).
  */
 #include "config.h"
 #include <stdio.h>
