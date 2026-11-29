@@ -233,7 +233,7 @@ static const char CONF_OK[] =
 "	action auto_ipsec;\n"
 "	remote_index cc_rm;\n"
 "	ipsec_mode tunnel;\n"
-"	ipsec_index { cc_ips; };\n"
+"	ipsec_index { cc_ips; cc_ips2; cc_ips3; };\n"
 "	ipsec_level require;\n"
 "	peers_sa_ipaddr \"192.0.2.1\";\n"
 "	my_sa_ipaddr \"192.0.2.100\";\n"
@@ -242,10 +242,24 @@ static const char CONF_OK[] =
 "	ipsec_sa_lifetime_time 3600 sec;\n"
 "	sa_index cc_esp;\n"
 "};\n"
+"ipsec cc_ips2 {\n"
+"	ipsec_sa_lifetime_time 2 hour;\n"
+"	ipsec_sa_lifetime_byte 1 MB;\n"
+"	ext_sequence on;\n"
+"	sa_index { cc_ah; cc_esp; };\n"
+"};\n"
+"ipsec cc_ips3 {\n"
+"	sa_index cc_ah;\n"
+"};\n"
 "sa cc_esp {\n"
 "	sa_protocol esp;\n"
 "	esp_enc_alg { aes256_cbc; aes128_cbc; };\n"
 "	esp_auth_alg { hmac_sha2_256; };\n"
+"};\n"
+"sa cc_ah {\n"
+"	sa_protocol ah;\n"
+"	ah_auth_alg { hmac_sha2_384; hmac_sha2_256; };\n"
+"	spi 4660;\n"
 "};\n";
 
 /* IPC-02: two ESP SAs in one ipsec -> "multiple ... defined" rejection */
@@ -361,6 +375,39 @@ static void sweep_remote(void)
 	CHECK(fails == 0, "oom: every failed remote allocation fails the copy (HS-01)");
 	CHECK(leaks == 0, "oom: remote copy failure paths free everything (DC/ID/AL/PK, HS-02)");
 	rc_vfree(idx);
+}
+
+/* PC-02/PC-03/SA-02: the policy -> ipsec list -> sa copy keeps order,
+ * scalars and absent/present children; the selectorlist allocation sweep
+ * (sweep_selectorlist) fails every allocation of this graph, including a
+ * late failure in the third IPsec entry after two complete ones. */
+static void test_policy_graph(void)
+{
+	struct rcf_selector *sl = NULL;
+	struct rcf_ipsec *a, *b, *c;
+	int ok;
+
+	ok = rcf_get_selector("cc_sel", &sl) == 0 && sl && sl->pl &&
+	    (a = sl->pl->ips) && (b = a->next) && (c = b->next) && !c->next;
+	CHECK(ok, "PC-03: three IPsec proposals copied in order");
+	if (!ok) { if (sl) rcf_free_selector(sl); return; }
+	CHECK(a->ipsec_sa_lifetime_time == 3600 && a->sa_esp && !a->sa_ah &&
+	    !a->sa_ipcomp, "PC-03: #1 ESP only, lifetime 3600");
+	CHECK(b->ipsec_sa_lifetime_time == 7200 &&
+	    b->ipsec_sa_lifetime_byte == 1048576 &&
+	    b->ext_sequence == RCT_BOOL_ON && b->sa_ah && b->sa_esp &&
+	    !b->sa_ipcomp, "PC-03: #2 AH+ESP, time/byte lifetime, ext_sequence");
+	CHECK(c->sa_ah && !c->sa_esp && c->ext_sequence != RCT_BOOL_ON,
+	    "PC-03: #3 AH only, ext_sequence unset");
+	CHECK(b->sa_ah->sa_protocol == RCT_SATYPE_AH && b->sa_ah->spi == 4660 &&
+	    count_alg(b->sa_ah->auth_alg) == 2 && b->sa_ah->enc_alg == NULL &&
+	    b->sa_esp->spi == 0 && count_alg(b->sa_esp->enc_alg) == 2,
+	    "SA-02: protocol, spi, present/absent algorithm lists");
+	CHECK(b->sa_ah != c->sa_ah && b->sa_ah->auth_alg != c->sa_ah->auth_alg &&
+	    a->sa_esp != b->sa_esp, "SA-02: each reference gets its own SA copy");
+	CHECK(sl->pl->peers_sa_ipaddr && sl->pl->my_sa_ipaddr &&
+	    sl->pl->pl_index && sl->pl->rm_index, "PC-02: policy indexes and SA addresses copied");
+	rcf_free_selector(sl);
 }
 
 static void sweep_selectorlist(void)
@@ -713,6 +760,7 @@ main(int argc, char **argv)
 	}
 	test_copy();
 	test_free_balance();
+	test_policy_graph();
 	sweep_remote();
 	sweep_selectorlist();
 	rcf_clean();
