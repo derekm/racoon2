@@ -110,6 +110,7 @@ static void parserep_fqdn_query(struct spmif_job *job, char **lines, int nline);
 static void parserep_slid(struct spmif_job *job, char **lines, int nline);
 static void parserep_migrate(struct spmif_job *job, char **lines, int nline);
 static ssize_t read_spmif(struct linereader *lr, int fd);
+static ssize_t write_all(int fd, const char *buf, size_t len);
 
 static void job_initqueue(struct spmif_handle *h);
 static struct spmif_job *job_new(enum job_type type);
@@ -222,6 +223,7 @@ spmif_init(void)
 	 */
 	if (login_spmif(fd) != 0) {
 		lr_free(spmifh.lr);
+		spmifh.lr = NULL;	/* HERMES_SPMD_LIFECYCLE LF-01 */
 		close(fd);
 		return -1;
 	}
@@ -362,7 +364,9 @@ login_spmif(int fd)
 			continue;
 		break;
 	}
-	if (strncmp(lr->lines[0], "220", 3) != 0) {
+	/* LR-01: the challenge follows "220 "; a bare "220" has none and
+	 * lines[0] + 4 would point past the line's terminating NUL */
+	if (strncmp(lr->lines[0], "220 ", 4) != 0) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "spmd I/F connection failed: %s\n", lr->lines[0]);
 		goto fail;
@@ -383,8 +387,11 @@ login_spmif(int fd)
 		goto fail;
 	}
 	if (vpasswd == NULL) {
-		plog(PLOG_INTERR, PLOGLOC, NULL, "could not get password(%.*s)\n",
-		    (int)vpasswd->l, vpasswd->s);
+		/* review 2026-11-28: this used to print vpasswd->l/->s, i.e.
+		 * dereference the NULL it had just tested (and would have
+		 * logged the secret had it been set) */
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "no password configured for spmd interface\n");
 		goto fail;
 	}
 	plen = vpasswd->l * 2 + 1;
@@ -407,13 +414,12 @@ login_spmif(int fd)
 		plog(PLOG_INTERR, PLOGLOC, NULL, "too long LOGIN command\n");
 		goto fail;
 	}
-	ret = write(fd, cmd, cmdlen);
+	ret = write_all(fd, cmd, cmdlen);	/* JQ-01: was a single write */
 	if (ret == -1) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "write: %s\n", strerror(errno));
 		goto fail;
 	}
-	/* XXX check partial write? */
 
 	/* receive reply of LOGIN */
 	for (;;) {
@@ -454,6 +460,7 @@ spmif_clean(int fd)
 	while ((job = job_get(&spmifh)) != NULL)
 		rc_free(job);
 	lr_free(spmifh.lr);
+	spmifh.lr = NULL;	/* LF-01: no stale reader for a later clean/init */
 	close(fd);
 }
 
@@ -874,18 +881,44 @@ parserep_migrate(struct spmif_job *job, char **lines, int nline)
  * return  0: reply not completed (read more).
  * return  n: reply consisted n lines.
  */
+/*
+ * HERMES_SPMD_LINE_READER LR-01: a reply line is "NNN-text" (continued) or
+ * "NNN text"/"NNN" (last).  Only a line of at least four characters whose
+ * fourth is the continuation mark continues the reply; anything shorter
+ * ends it (the consumer then rejects its status), and line[3] is never
+ * read past the line's own terminating NUL.
+ */
+static int
+reply_line_continues(const char *line)
+{
+	return strnlen(line, 4) == 4 && line[3] == MARK_REP_CONTINUE;
+}
+
 static ssize_t
-read_spmif(struct linereader *lr, int fd)
+reply_complete(struct linereader *lr)
 {
 	size_t i;
 
+	for (i = 0; i < lr->nline; i++)
+		if (!reply_line_continues(lr->lines[i]))
+			return (ssize_t)(i + 1);	/* end of reply found */
+	return 0;
+}
+
+static ssize_t
+read_spmif(struct linereader *lr, int fd)
+{
+	ssize_t n;
+
+	/*
+	 * LR-02: a complete reply may already be buffered (two replies
+	 * coalesced into one read); return it before blocking for more.
+	 */
+	if ((n = reply_complete(lr)) > 0)
+		return n;
 	if (lr_read(lr, fd) != 0)
 		return -1;
-	/* parse */
-	for (i = 0; i < lr->nline; i++)
-		if (lr->lines[i][3] != MARK_REP_CONTINUE)
-			return i + 1;		/* end of reply found */
-	return 0;				/* more line to read */
+	return reply_complete(lr);		/* 0: more lines to read */
 }
 
 
@@ -911,13 +944,39 @@ job_new(enum job_type type)
 	return job;
 }
 
+/*
+ * HERMES_SPMD_JOB_QUEUE JQ-01: a command is only sent when every byte is
+ * written; retry short writes and EINTR, fail on anything else.
+ */
+static ssize_t
+write_all(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+	ssize_t ret;
+
+	while (off < len) {
+		ret = write(fd, buf + off, len - off);
+		if (ret == -1) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (ret == 0) {
+			errno = EIO;
+			return -1;
+		}
+		off += (size_t)ret;
+	}
+	return (ssize_t)off;
+}
+
 static void
 job_post(struct spmif_handle *h, struct spmif_job *job)
 {
 	ssize_t ret;
 
 	if (h->job_head == NULL) {
-		ret = write(job->fd, job->buf, strlen(job->buf));
+		ret = write_all(job->fd, job->buf, strlen(job->buf));
 		if (ret == -1) {
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			     "write: %s\n", strerror(errno));
@@ -936,7 +995,7 @@ job_next(struct spmif_handle *h)
 
 	job = h->job_head;
 	if (job) {
-		ret = write(job->fd, job->buf, strlen(job->buf));
+		ret = write_all(job->fd, job->buf, strlen(job->buf));
 		if (ret == -1) {
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			     "write: %s\n", strerror(errno));
@@ -1003,6 +1062,7 @@ lr_init(const char *name)
 	lr->next = lr->buf;
 	if ((lr->id_string = rc_strdup(name)) == NULL) {
 		plog(PLOG_INTERR, PLOGLOC, NULL, "out of memory\n");
+		rc_free(lr);	/* LR-04: was leaked */
 		return NULL;
 	}
 
@@ -1012,6 +1072,8 @@ lr_init(const char *name)
 static void
 lr_free(struct linereader *lr)
 {
+	if (lr == NULL)		/* LF-01: clean before any reader existed */
+		return;
 	rc_free(lr->id_string);
 	rc_free(lr);
 }

@@ -175,6 +175,21 @@ plog_test_SOURCES = plog_test.c
 plog_test_LDADD = plog.lo rbuf.lo vmbuf.lo $(LTLIBOBJS) -lpthread
 plog_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=free
 
+# spmif_lr_test drives the static spmd I/F reply reader and command writer
+# (#includes if_spmd.c) over a private socketpair: short/blank reply lines
+# end a reply without reading past them (LR-01), a coalesced second reply
+# is returned without another read (LR-02), one-byte short writes and EINTR
+# still send every byte exactly once (JQ-01, --wrap=write), and cleanup is
+# NULL/idempotent-safe (LF-01).  No spmd, no kernel state.
+TESTS += spmif_lr_test
+check_PROGRAMS += spmif_lr_test
+spmif_lr_test_SOURCES = spmif_lr_test.c
+spmif_lr_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo \
+	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
+	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
+	$(LTLIBOBJS) -lpcap -lpthread
+spmif_lr_test_LDFLAGS = -Wl,--wrap=write
+
 # cfcopy_test exercises the lib/cfsetup.c configuration deep-copy and
 # destructor paths (Hermes review pass 2026-11-28: DC-01..03, ID-01, AL-01,
 # PK-01, SCOPY-01/02, HS-01/02, HP-01/02, IPC-01/02, SA-01 and the kmp copy
