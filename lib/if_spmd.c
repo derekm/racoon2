@@ -41,8 +41,11 @@
 #include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/time.h>
 
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <netdb.h>
@@ -63,6 +66,9 @@
 #define MARK_REP_CONTINUE	'-'
 #define MARK_REP_END		' '
 
+#define SPMIF_SLID_MAX		255	/* CE-01: selector token bytes */
+#define SPMIF_LOGIN_TIMEOUT	30	/* LC-02: seconds, connect + login */
+
 
 struct spmif_handle {
 #if 0
@@ -74,6 +80,16 @@ struct spmif_handle {
 	/* job queue; I'd like to use STAILQ */
 	struct spmif_job *job_head;
 	struct spmif_job **job_tailp;
+
+	/*
+	 * HERMES_SPMD_LIFECYCLE LF-02/LF-04: one session at a time.  "active"
+	 * and "fd" name the only descriptor this state belongs to; "gen"
+	 * changes on every init/clean so a callback that tears the session
+	 * down is detected by the handler that invoked it (RP-03).
+	 */
+	int active;
+	int fd;
+	unsigned int gen;
 };
 
 struct spmif_job {
@@ -92,7 +108,13 @@ struct spmif_job {
 	void *tag;
 
 	int fd;
-	char buf[200];
+	/*
+	 * CE-04: MIGRATE is the longest command: "MIGRATE" + a selector
+	 * token of at most SPMIF_SLID_MAX bytes + four numeric addresses of
+	 * at most NI_MAXHOST bytes each (scoped IPv6 included) + CRLF.
+	 * Anything longer is refused, never truncated.
+	 */
+	char buf[8 + SPMIF_SLID_MAX + 4 * (NI_MAXHOST + 1) + 3];
 
 	/* job queue */
 	struct spmif_job *next;
@@ -104,21 +126,35 @@ static int open_spmif_sa(struct sockaddr *sa);
 #endif
 static int open_spmif_local(const char *path);
 static int login_spmif(int fd);
+static int set_cloexec(int fd);
+static int set_io_timeout(int fd, int seconds);
+static int spmif_socket(int family, int proto, const char *what);
 static void parserep_policy_add(struct spmif_job *job, char **lines, int nline);
 static void parserep_policy_delete(struct spmif_job *job, char **lines, int nline);
 static void parserep_fqdn_query(struct spmif_job *job, char **lines, int nline);
 static void parserep_slid(struct spmif_job *job, char **lines, int nline);
+static int reply_status(char **lines, int nline);
+static char *reply_payload(char *line);
 static void parserep_migrate(struct spmif_job *job, char **lines, int nline);
 static ssize_t read_spmif(struct linereader *lr, int fd);
+static ssize_t reply_complete(struct linereader *lr);
+static size_t login_read(struct linereader *lr, int fd);
 static ssize_t write_all(int fd, const char *buf, size_t len);
 
 static void job_initqueue(struct spmif_handle *h);
+static int post_policy(enum job_type, int, int (*)(void *, int), void *,
+    rc_vchar_t *, long, rc_type, struct rc_addrlist *, struct rc_addrlist *,
+    struct sockaddr *, struct sockaddr *);
 static struct spmif_job *job_new(enum job_type type);
-static void job_post(struct spmif_handle *h, struct spmif_job *job);
+static int job_post(struct spmif_handle *h, struct spmif_job *job);
 static void job_next(struct spmif_handle *h);
 static void job_put(struct spmif_handle *h, struct spmif_job *job);
 static struct spmif_job *job_get(struct spmif_handle *h);
 static int job_cancel(struct spmif_handle *h, void *tag);
+static void job_settle_failed(struct spmif_job *job);
+static int session_ok(int fd);
+static int slid_token(const rc_vchar_t *slid, char *out, size_t outlen);
+static int addr_token(const struct sockaddr *sa, char *out, size_t outlen);
 
 static struct spmif_handle spmifh;
 
@@ -131,6 +167,8 @@ struct linereader {
 
 	char *id_string;
 };
+
+#define LR_WOULDBLOCK	2	/* lr_read: no data yet, state kept */
 
 static struct linereader *lr_init(const char *name);
 static void lr_free(struct linereader *lr);
@@ -150,6 +188,13 @@ spmif_init(void)
 {
 	struct rc_addrlist *addrlist, *addr;
 	int fd;
+
+	/* LF-02: never overwrite a live session's queue or reader */
+	if (spmifh.active) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "spmd I/F already initialized (fd %d)\n", spmifh.fd);
+		return -1;
+	}
 
 	/*
 	 * Unfortunately, we currently can't distinguish 'no
@@ -221,13 +266,70 @@ spmif_init(void)
 	/*
 	 * authenticate
 	 */
-	if (login_spmif(fd) != 0) {
+	if (login_spmif(fd) != 0 || set_io_timeout(fd, 0) != 0) {
 		lr_free(spmifh.lr);
 		spmifh.lr = NULL;	/* HERMES_SPMD_LIFECYCLE LF-01 */
 		close(fd);
 		return -1;
 	}
 
+	spmifh.active = 1;
+	spmifh.fd = fd;
+	spmifh.gen++;
+	return fd;
+}
+
+/*
+ * LC-01: the spmd I/F is a privileged control channel; hook scripts that
+ * iked/kinkd exec must not inherit it.  LC-02: bound connect and login
+ * with a send/receive timeout (cleared again once logged in).
+ */
+static int
+set_cloexec(int fd)
+{
+	int fl = fcntl(fd, F_GETFD);
+
+	if (fl == -1 || fcntl(fd, F_SETFD, fl | FD_CLOEXEC) == -1)
+		return -1;
+	return 0;
+}
+
+static int
+set_io_timeout(int fd, int seconds)
+{
+	struct timeval tv;
+
+	tv.tv_sec = seconds;
+	tv.tv_usec = 0;
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1 ||
+	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == -1) {
+		plog(PLOG_INTWARN, PLOGLOC, NULL,
+		    "spmd I/F: setsockopt timeout: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* create a stream socket that is close-on-exec and has the login budget */
+static int
+spmif_socket(int family, int proto, const char *what)
+{
+	int fd, e;
+
+	if ((fd = socket(family, SOCK_STREAM, proto)) == -1) {
+		plog(PLOG_INTWARN, PLOGLOC, NULL,
+		    "socket: %s: %s\n", what, strerror(errno));
+		return -1;
+	}
+	if (set_cloexec(fd) != 0 ||
+	    set_io_timeout(fd, SPMIF_LOGIN_TIMEOUT) != 0) {
+		e = errno;
+		plog(PLOG_INTWARN, PLOGLOC, NULL,
+		    "spmd I/F socket setup: %s: %s\n", what, strerror(e));
+		close(fd);
+		errno = e;
+		return -1;
+	}
 	return fd;
 }
 
@@ -254,8 +356,7 @@ open_spmif_fqdn(const char *host, int port)
 	fd = -1;
 	cause = NULL;
 	for (res = res0; res != NULL; res = res->ai_next) {
-		fd = socket(res->ai_family, res->ai_socktype,
-		    res->ai_protocol);
+		fd = spmif_socket(res->ai_family, res->ai_protocol, host);
 		if (fd == -1) {
 			cause = "socket";
 			continue;
@@ -284,11 +385,8 @@ open_spmif_sa(struct sockaddr *sa)
 {
 	int fd;
 
-	if ((fd = socket(sa->sa_family, SOCK_STREAM, 0)) == -1) {
-		plog(PLOG_INTWARN, PLOGLOC, NULL,
-		    "socket: %s\n", strerror(errno));
+	if ((fd = spmif_socket(sa->sa_family, 0, "spmd I/F")) == -1)
 		return -1;
-	}
 	if (connect(fd, sa, SA_LEN(sa)) == -1) {
 		close(fd);
 		plog(PLOG_INTWARN, PLOGLOC, NULL,
@@ -303,13 +401,10 @@ static int
 open_spmif_local(const char *path)
 {
 	struct sockaddr_un su;
-	int fd;
+	int fd, e;
 
-	if ((fd = socket(PF_UNIX, SOCK_STREAM, 0)) == -1) {
-		plog(PLOG_INTWARN, PLOGLOC, NULL,
-		    "socket: %s: %s\n", path, strerror(errno));
+	if ((fd = spmif_socket(PF_UNIX, 0, path)) == -1)
 		return -1;
-	}
 
 #ifndef SUN_LEN
 #define SUN_LEN(su) ((su)->sun_path - (char *)(su) + strlen((su)->sun_path))
@@ -328,12 +423,37 @@ open_spmif_local(const char *path)
 #endif
 
 	if (connect(fd, (void *)&su, (socklen_t)SUN_LEN(&su)) == -1) {
+		e = errno;	/* LC-04: report and keep the connect errno */
 		plog(PLOG_INTWARN, PLOGLOC, NULL,
-		    "connect: %s: %s\n", path, strerror(errno));
+		    "connect: %s: %s\n", path, strerror(e));
 		close(fd);
+		errno = e;
 		return -1;
 	}
 	return fd;
+}
+
+/*
+ * LC-02/LR-03: during login the socket has SO_RCVTIMEO; a timeout
+ * (would-block) is a login failure, never a busy retry.
+ */
+static size_t
+login_read(struct linereader *lr, int fd)
+{
+	ssize_t n;
+	int r;
+
+	for (;;) {
+		if ((n = reply_complete(lr)) > 0)
+			return (size_t)n;
+		if ((r = lr_read(lr, fd)) != 0) {
+			if (r == LR_WOULDBLOCK)
+				plog(PLOG_INTERR, PLOGLOC, NULL,
+				    "spmd I/F: no reply within %d seconds\n",
+				    SPMIF_LOGIN_TIMEOUT);
+			return (size_t)-1;
+		}
+	}
 }
 
 static int
@@ -356,14 +476,8 @@ login_spmif(int fd)
 	lr = spmifh.lr;
 
 	/* receive initial greeting */
-	for (;;) {
-		nline = read_spmif(lr, fd);
-		if (nline == (size_t)-1)
-			goto fail;
-		if (nline == 0)
-			continue;
-		break;
-	}
+	if ((nline = login_read(lr, fd)) == (size_t)-1)
+		goto fail;
 	/* LR-01: the challenge follows "220 "; a bare "220" has none and
 	 * lines[0] + 4 would point past the line's terminating NUL */
 	if (strncmp(lr->lines[0], "220 ", 4) != 0) {
@@ -422,14 +536,8 @@ login_spmif(int fd)
 	}
 
 	/* receive reply of LOGIN */
-	for (;;) {
-		nline = read_spmif(lr, fd);
-		if (nline == (size_t)-1)
-			goto fail;
-		if (nline == 0)
-			continue;
-		break;
-	}
+	if ((nline = login_read(lr, fd)) == (size_t)-1)
+		goto fail;
 	if (strncmp(lr->lines[0], "250", 3) != 0) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "spmd LOGIN failed: %s\n", lr->lines[0]);
@@ -452,16 +560,122 @@ fail:
 	return error;
 }
 
+/*
+ * Tear down the session.  LF-04: only the descriptor this state owns is
+ * closed; a stale or repeated clean is a logged no-op.  LF-03: every job
+ * still queued is settled exactly once with a failure result (policy
+ * add/delete/migrate: -1; FQDN/SLID: NULL) after the session is gone, so
+ * owners never wait forever; canceled jobs get no callback.  Callbacks
+ * run with the session inactive, so anything they post is refused.
+ */
 void
 spmif_clean(int fd)
 {
-	struct spmif_job *job;
+	struct spmif_job *job, *pending;
 
-	while ((job = job_get(&spmifh)) != NULL)
-		rc_free(job);
+	if (!spmifh.active || fd != spmifh.fd) {
+		if (spmifh.active || fd != -1)
+			plog(PLOG_INTWARN, PLOGLOC, NULL,
+			    "spmd I/F: ignoring clean of fd %d (active %d)\n",
+			    fd, spmifh.active ? spmifh.fd : -1);
+		return;
+	}
+	pending = spmifh.job_head;
+	job_initqueue(&spmifh);
 	lr_free(spmifh.lr);
 	spmifh.lr = NULL;	/* LF-01: no stale reader for a later clean/init */
+	spmifh.active = 0;
+	spmifh.fd = -1;
+	spmifh.gen++;
 	close(fd);
+
+	while ((job = pending) != NULL) {
+		pending = job->next;
+		if (job->callback.generic != NULL)
+			job_settle_failed(job);
+		rc_free(job);
+	}
+}
+
+static void
+job_settle_failed(struct spmif_job *job)
+{
+	switch (job->type) {
+	case JOB_POLICY_ADD:
+		(void)(*job->callback.policy_add)(job->tag, -1);
+		break;
+	case JOB_POLICY_DELETE:
+		(void)(*job->callback.policy_delete)(job->tag, -1);
+		break;
+	case JOB_MIGRATE:
+		(void)(*job->callback.migrate)(job->tag, -1);
+		break;
+	case JOB_FQDN_QUERY:
+		(void)(*job->callback.fqdn_query)(job->tag, NULL);
+		break;
+	case JOB_SLID:
+		(void)(*job->callback.slid)(job->tag, NULL);
+		break;
+	case JOB_CANCELED:
+	default:
+		break;
+	}
+}
+
+/* LF-04: a post must name the live session's own descriptor */
+static int
+session_ok(int fd)
+{
+	if (spmifh.active && fd == spmifh.fd)
+		return 1;
+	plog(PLOG_INTERR, PLOGLOC, NULL,
+	    "spmd I/F: no session for fd %d\n", fd);
+	return 0;
+}
+
+/*
+ * CE-01: a selector index is one protocol token: 1..SPMIF_SLID_MAX
+ * printable non-space bytes (no CR/LF/NUL/whitespace).
+ */
+static int
+slid_token(const rc_vchar_t *slid, char *out, size_t outlen)
+{
+	size_t i;
+
+	if (slid == NULL || slid->l == 0 || slid->l > SPMIF_SLID_MAX ||
+	    slid->l >= outlen)
+		goto bad;
+	for (i = 0; i < slid->l; i++) {
+		unsigned char c = ((const unsigned char *)slid->v)[i];
+
+		if (c > 0x7e || !isgraph(c))
+			goto bad;
+	}
+	memcpy(out, slid->v, slid->l);
+	out[slid->l] = '\0';
+	return 0;
+bad:
+	plog(PLOG_INTERR, PLOGLOC, NULL,
+	    "invalid selector index for spmd command\n");
+	return -1;
+}
+
+/*
+ * CE-03: format each address into caller-owned storage (no shared
+ * scratch ring, so simultaneously live results cannot alias) and refuse
+ * a failed conversion instead of sending a placeholder.
+ */
+static int
+addr_token(const struct sockaddr *sa, char *out, size_t outlen)
+{
+	if (sa == NULL ||
+	    getnameinfo(sa, (socklen_t)SA_LEN(sa), out, (socklen_t)outlen,
+	    NULL, 0, NI_NUMERICHOST) != 0) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "invalid address for spmd command\n");
+		return -1;
+	}
+	return 0;
 }
 
 
@@ -493,53 +707,8 @@ spmif_post_policy_add(int fd, int (*callback)(void *, int), void *tag,
     /*struct sockaddr *sp_src, struct sockaddr *sp_dst, */
     struct sockaddr *sa_src, struct sockaddr *sa_dst)
 {
-	char *bufend, *p;
-	struct spmif_job *job;
-
-	/*
-	 * CE-02: only the two modes spmd speaks; never coerce an unknown
-	 * mode to transport, and a tunnel needs both SA endpoints.
-	 */
-	if ((samode != RCT_IPSM_TRANSPORT && samode != RCT_IPSM_TUNNEL) ||
-	    sp_src == NULL || sp_dst == NULL ||
-	    sp_src->a.ipaddr == NULL || sp_dst->a.ipaddr == NULL ||
-	    (samode == RCT_IPSM_TUNNEL && (sa_src == NULL || sa_dst == NULL))) {
-		plog(PLOG_INTERR, PLOGLOC, NULL,
-		    "invalid policy request (mode %d) for spmd\n", (int)samode);
-		return -1;
-	}
-
-	if ((job = job_new(JOB_POLICY_ADD)) == NULL)
-		return -1;
-	job->callback.policy_add = callback;
-	job->tag = tag;
-
-	p = &job->buf[0];
-	bufend = &job->buf[0] + sizeof(job->buf);
-
-	if (saprintf(&p, bufend, "POLICY ADD %s %ld %s %s/%d %s/%d",
-	    rc_vmem2str(slid), lifetime,
-	    samode == RCT_IPSM_TUNNEL ? "tunnel" : "transport",
-	    rcs_sa2str_wop(sp_src->a.ipaddr), sp_src->prefixlen,
-	    rcs_sa2str_wop(sp_dst->a.ipaddr), sp_dst->prefixlen))
-		goto fail;
-
-	if (samode == RCT_IPSM_TUNNEL) {
-		if (saprintf(&p, bufend, " %s %s",
-		    rcs_sa2str_wop(sa_src), rcs_sa2str_wop(sa_dst)))
-			goto fail;
-	}
-
-	if (saprintf(&p, bufend, CRLF_STR))
-		goto fail;
-
-	job->fd = fd;
-	job_post(&spmifh, job);
-	return 0;
-
-fail:
-	rc_free(job);
-	return -1;
+	return post_policy(JOB_POLICY_ADD, fd, callback, tag, slid, lifetime,
+	    samode, sp_src, sp_dst, sa_src, sa_dst);
 }
 
 int
@@ -548,8 +717,28 @@ spmif_post_policy_delete(int fd, int (*callback)(void *, int),
     struct rc_addrlist *sp_src, struct rc_addrlist *sp_dst,
     struct sockaddr *sa_src, struct sockaddr *sa_dst)
 {
+	return post_policy(JOB_POLICY_DELETE, fd, callback, tag, slid, 0,
+	    samode, sp_src, sp_dst, sa_src, sa_dst);
+}
+
+/*
+ * POLICY ADD <slid> <lifetime> <mode> <src>/<plen> <dst>/<plen> [<sa> <sa>]
+ * POLICY DELETE <slid> <mode> <src>/<plen> <dst>/<plen> [<sa> <sa>]
+ * Returns 0 once the complete command is written or queued behind the
+ * in-flight one (not when spmd acknowledges it: that is the callback),
+ * -1 if it was refused or could not be written; nothing is queued then.
+ */
+static int
+post_policy(enum job_type type, int fd, int (*callback)(void *, int),
+    void *tag, rc_vchar_t *slid, long lifetime, rc_type samode,
+    struct rc_addrlist *sp_src, struct rc_addrlist *sp_dst,
+    struct sockaddr *sa_src, struct sockaddr *sa_dst)
+{
 	char *bufend, *p;
 	struct spmif_job *job;
+	char sl[SPMIF_SLID_MAX + 1];
+	char s[NI_MAXHOST], d[NI_MAXHOST], ss[NI_MAXHOST], sd[NI_MAXHOST];
+	int splen, dplen, maxp;
 
 	/*
 	 * CE-02: only the two modes spmd speaks; never coerce an unknown
@@ -563,33 +752,59 @@ spmif_post_policy_delete(int fd, int (*callback)(void *, int),
 		    "invalid policy request (mode %d) for spmd\n", (int)samode);
 		return -1;
 	}
-
-	if ((job = job_new(JOB_POLICY_DELETE)) == NULL)
+	if (!session_ok(fd) || slid_token(slid, sl, sizeof(sl)) != 0 ||
+	    addr_token(sp_src->a.ipaddr, s, sizeof(s)) != 0 ||
+	    addr_token(sp_dst->a.ipaddr, d, sizeof(d)) != 0)
 		return -1;
-	job->callback.policy_delete = callback;
+	/* CE-02: one family, prefixes within it */
+	maxp = sp_src->a.ipaddr->sa_family == AF_INET6 ? 128 : 32;
+	splen = sp_src->prefixlen;
+	dplen = sp_dst->prefixlen;
+	if (sp_src->a.ipaddr->sa_family != sp_dst->a.ipaddr->sa_family ||
+	    splen < 0 || splen > maxp || dplen < 0 || dplen > maxp ||
+	    lifetime < 0) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "invalid selector addresses/lifetime for spmd command\n");
+		return -1;
+	}
+	if (samode == RCT_IPSM_TUNNEL &&
+	    (addr_token(sa_src, ss, sizeof(ss)) != 0 ||
+	     addr_token(sa_dst, sd, sizeof(sd)) != 0))
+		return -1;
+
+	if ((job = job_new(type)) == NULL)
+		return -1;
+	if (type == JOB_POLICY_ADD)
+		job->callback.policy_add = callback;
+	else
+		job->callback.policy_delete = callback;
 	job->tag = tag;
 
 	p = &job->buf[0];
 	bufend = &job->buf[0] + sizeof(job->buf);
 
-	if (saprintf(&p, bufend, "POLICY DELETE %s %s %s/%d %s/%d",
-	    rc_vmem2str(slid),
-	    samode == RCT_IPSM_TUNNEL ? "tunnel" : "transport",
-	    rcs_sa2str_wop(sp_src->a.ipaddr), sp_src->prefixlen,
-	    rcs_sa2str_wop(sp_dst->a.ipaddr), sp_dst->prefixlen))
-		goto fail;
-
-	if (samode == RCT_IPSM_TUNNEL) {
-		if (saprintf(&p, bufend, " %s %s",
-		    rcs_sa2str_wop(sa_src), rcs_sa2str_wop(sa_dst)))
+	if (type == JOB_POLICY_ADD) {
+		if (saprintf(&p, bufend, "POLICY ADD %s %ld %s %s/%d %s/%d",
+		    sl, lifetime,
+		    samode == RCT_IPSM_TUNNEL ? "tunnel" : "transport",
+		    s, splen, d, dplen))
+			goto fail;
+	} else {
+		if (saprintf(&p, bufend, "POLICY DELETE %s %s %s/%d %s/%d",
+		    sl, samode == RCT_IPSM_TUNNEL ? "tunnel" : "transport",
+		    s, splen, d, dplen))
 			goto fail;
 	}
-
+	if (samode == RCT_IPSM_TUNNEL) {
+		if (saprintf(&p, bufend, " %s %s", ss, sd))
+			goto fail;
+	}
 	if (saprintf(&p, bufend, CRLF_STR))
 		goto fail;
 
 	job->fd = fd;
-	job_post(&spmifh, job);
+	if (job_post(&spmifh, job) != 0)
+		goto fail;
 	return 0;
 
 fail:
@@ -606,6 +821,8 @@ spmif_post_fqdn_query(int fd, int (*callback)(void *, const char *),
 	size_t used;
 	int gai_errno;
 
+	if (!session_ok(fd) || sa == NULL)
+		return -1;
 	if ((job = job_new(JOB_FQDN_QUERY)) == NULL)
 		return -1;
 	job->callback.fqdn_query = callback;
@@ -626,7 +843,8 @@ spmif_post_fqdn_query(int fd, int (*callback)(void *, const char *),
 	}
 
 	job->fd = fd;
-	job_post(&spmifh, job);
+	if (job_post(&spmifh, job) != 0)
+		goto fail;
 	return 0;
 
 fail:
@@ -641,6 +859,8 @@ spmif_post_slid(int fd, int (*callback)(void *, const char *),
 	struct spmif_job *job;
 	size_t used;
 
+	if (!session_ok(fd))
+		return -1;
 	if ((job = job_new(JOB_SLID)) == NULL)
 		return -1;
 	job->callback.slid = callback;
@@ -654,7 +874,8 @@ spmif_post_slid(int fd, int (*callback)(void *, const char *),
 	}
 
 	job->fd = fd;
-	job_post(&spmifh, job);
+	if (job_post(&spmifh, job) != 0)
+		goto fail;
 
 	return 0;
 
@@ -671,7 +892,16 @@ spmif_post_migrate(int fd, int (*callback)(void *, int),
 {
 	char *bufend, *p;
 	struct spmif_job *job;
+	char sl[SPMIF_SLID_MAX + 1];
+	char a[4][NI_MAXHOST];
 
+	/* CE-01/CE-03: validated token, independently owned addresses */
+	if (!session_ok(fd) || slid_token(slid, sl, sizeof(sl)) != 0 ||
+	    addr_token(sa_src, a[0], sizeof(a[0])) != 0 ||
+	    addr_token(sa_dst, a[1], sizeof(a[1])) != 0 ||
+	    addr_token(sa2_src, a[2], sizeof(a[2])) != 0 ||
+	    addr_token(sa2_dst, a[3], sizeof(a[3])) != 0)
+		return -1;
 	if ((job = job_new(JOB_MIGRATE)) == NULL)
 		return -1;
 	job->callback.migrate = callback;
@@ -681,15 +911,14 @@ spmif_post_migrate(int fd, int (*callback)(void *, int),
 	bufend = p + sizeof(job->buf);
 
 	if (saprintf(&p, bufend, "MIGRATE %s %s %s %s %s",
-		       rc_vmem2str(slid),
-		       rcs_sa2str_wop(sa_src), rcs_sa2str_wop(sa_dst),
-		       rcs_sa2str_wop(sa2_src), rcs_sa2str_wop(sa2_dst)))
+		       sl, a[0], a[1], a[2], a[3]))
 		goto fail;
 	if (saprintf(&p, bufend, CRLF_STR))
 		goto fail;
 
 	job->fd = fd;
-	job_post(&spmifh, job);
+	if (job_post(&spmifh, job) != 0)
+		goto fail;
 
 	return 0;
 
@@ -704,8 +933,8 @@ spmif_post_quit(int fd)
 	const char *quit_cmd = "QUIT" CRLF_STR;
 	ssize_t ret;
 
-	/* send QUIT */
-	ret = write(fd, quit_cmd, strlen(quit_cmd));
+	/* send QUIT (CE-04: complete write, EINTR/short-write safe) */
+	ret = write_all(fd, quit_cmd, strlen(quit_cmd));
 	if (ret == -1) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "write: %s\n", strerror(errno));
@@ -733,8 +962,11 @@ spmif_handler(int fd)
 {
 	struct spmif_job *job;
 	struct linereader *lr;
-	int nline;
+	int nline, more;
+	unsigned int gen;
 
+	if (!spmifh.active || fd != spmifh.fd || spmifh.lr == NULL)
+		return -1;	/* LF-04: not this session's descriptor */
 	lr = spmifh.lr;
 
 	nline = (int)read_spmif(lr, fd);
@@ -746,12 +978,28 @@ spmif_handler(int fd)
 		return 0;
 
 	if ((job = job_get(&spmifh)) == NULL) {
+		/*
+		 * RP-04: spmd sends no notifications; a reply without an
+		 * in-flight job is logged and dropped.  Replies are matched
+		 * positionally, so it cannot be handed to a later job.
+		 */
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		     "reply from spmd while there is no job: %s\n",
 		     lr->lines[0]);
 		lr_consume(lr, (size_t)nline);
 		return 0;		/* error but not fatal */
 	}
+
+	/*
+	 * RP-03: the head of the queue was the in-flight command.  Whether
+	 * another command is waiting to be sent is decided now: a callback
+	 * posting into the then-empty queue writes its command itself
+	 * (job_post), so sending the head again afterwards would duplicate
+	 * it.  A callback that tears the session down (gen changes) leaves
+	 * nothing here to touch.
+	 */
+	more = spmifh.job_head != NULL;
+	gen = spmifh.gen;
 
 	if (job->callback.generic != NULL) {
 		switch (job->type) {
@@ -779,23 +1027,63 @@ spmif_handler(int fd)
 		}
 	}
 
-	lr_consume(lr, nline);
 	rc_free(job);
+	if (spmifh.gen != gen)
+		return 0;	/* torn down by the callback */
+	lr_consume(lr, nline);
 
-	if (spmifh.job_head != NULL)
+	if (more && spmifh.job_head != NULL)
 		job_next(&spmifh);
 
 	return 0;
+}
+
+/*
+ * RP-01: a reply is complete (LR-01 framing) and every line must carry
+ * the same three-digit status as its last line; returns that status or
+ * -1 for a malformed/inconsistent reply (which is then a failure).
+ */
+static int
+reply_status(char **lines, int nline)
+{
+	int i, code = -1;
+
+	for (i = 0; i < nline; i++) {
+		const char *l = lines[i];
+		int c;
+
+		if (strnlen(l, 3) < 3 || !isdigit((unsigned char)l[0]) ||
+		    !isdigit((unsigned char)l[1]) ||
+		    !isdigit((unsigned char)l[2]) ||
+		    (l[3] != '\0' && l[3] != MARK_REP_CONTINUE &&
+		     l[3] != MARK_REP_END))
+			return -1;
+		c = (l[0] - '0') * 100 + (l[1] - '0') * 10 + (l[2] - '0');
+		if (code != -1 && c != code)
+			return -1;
+		code = c;
+	}
+	return code;
+}
+
+/* RP-02: payload text of "250 text"/"250-text"; NULL when there is none */
+static char *
+reply_payload(char *line)
+{
+	if (strnlen(line, 4) < 4 || line[4] == '\0')
+		return NULL;
+	return &line[4];
 }
 
 static void
 /*ARGSUSED*/
 parserep_policy_add(struct spmif_job *job, char **lines, int nline)
 {
-	int result;
+	int result, code;
 
 	/* check status code */
-	if (lines[0][0] == '2') {
+	code = reply_status(lines, nline);
+	if (code >= 200 && code <= 299) {
 		plog(PLOG_DEBUG, PLOGLOC, NULL,
 		    "POLICY ADD ok: %s\n", lines[0]);
 		result = 0;
@@ -813,10 +1101,11 @@ static void
 /*ARGSUSED*/
 parserep_policy_delete(struct spmif_job *job, char **lines, int nline)
 {
-	int result;
+	int result, code;
 
 	/* check status code */
-	if (lines[0][0] == '2') {
+	code = reply_status(lines, nline);
+	if (code >= 200 && code <= 299) {
 		plog(PLOG_DEBUG, PLOGLOC, NULL,
 		    "POLICY DELETE ok: %s\n", lines[0]);
 		result = 0;
@@ -837,18 +1126,23 @@ parserep_fqdn_query(struct spmif_job *job, char **lines, int nline)
 	size_t fqdnlen;
 
 	/* check status code */
-	if (strncmp(lines[0], "250", 3) == 0) {
+	fqdn = NULL;
+	if (reply_status(lines, nline) == 250 &&
+	    (fqdn = reply_payload(lines[0])) != NULL) {
 		if (nline > 1)
 			plog(PLOG_INTWARN, PLOGLOC, NULL,
 			    "more than 1 FQDN from spmd; extras ignored\n");
-		fqdn = &lines[0][4];
-		fqdnlen = strlen(fqdn);
-		/* strip DNS tree root */
-		if (fqdnlen > 0 && fqdn[fqdnlen - 1] == '.')
-			fqdn[fqdnlen - 1] = '\0';
 		plog(PLOG_DEBUG, PLOGLOC, NULL,
 		    "FQDN QUERY ok: %s\n", lines[0]);
-	} else {
+		fqdnlen = strlen(fqdn);
+		/* strip DNS tree root (one dot); "." alone is no name.
+		 * The callback borrows reader storage until it returns. */
+		if (fqdnlen > 0 && fqdn[fqdnlen - 1] == '.')
+			fqdn[fqdnlen - 1] = '\0';
+		if (fqdn[0] == '\0')
+			fqdn = NULL;
+	}
+	if (fqdn == NULL) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "FQDN QUERY failed: %s\n", lines[0]);
 		fqdn = NULL;
@@ -863,15 +1157,16 @@ parserep_slid(struct spmif_job *job, char **lines, int nline)
 {
 	char *slid;
 
-	/* check status code */
-	if (strncmp(lines[0], "250", 3) == 0) {
+	/* check status code; the callback borrows reader storage */
+	slid = NULL;
+	if (reply_status(lines, nline) == 250 &&
+	    (slid = reply_payload(lines[0])) != NULL) {
 		if (nline > 1)
 			plog(PLOG_INTWARN, PLOGLOC, NULL,
 			    "more than 1 selector index from spmd; "
 			    "extras ignored\n");
 
 		plog(PLOG_DEBUG, PLOGLOC, NULL, "SLID ok: %s\n", lines[0]);
-		slid = &lines[0][4];
 	} else {
 		plog(PLOG_INTERR, PLOGLOC, NULL, "SLID failed: %s\n", lines[0]);
 		slid = NULL;
@@ -885,10 +1180,11 @@ static void
 /*ARGSUSED*/
 parserep_migrate(struct spmif_job *job, char **lines, int nline)
 {
-	int result;
+	int result, code;
 
 	/* check status code */
-	if (lines[0][0] == '2') {
+	code = reply_status(lines, nline);
+	if (code >= 200 && code <= 299) {
 		plog(PLOG_DEBUG, PLOGLOC, NULL,
 		    "MIGRATE ok: %s\n", lines[0]);
 		result = 0;
@@ -940,9 +1236,13 @@ read_spmif(struct linereader *lr, int fd)
 	 * LR-02: a complete reply may already be buffered (two replies
 	 * coalesced into one read); return it before blocking for more.
 	 */
+	int r;
+
 	if ((n = reply_complete(lr)) > 0)
 		return n;
-	if (lr_read(lr, fd) != 0)
+	if ((r = lr_read(lr, fd)) == LR_WOULDBLOCK)
+		return 0;			/* LR-03: nothing yet */
+	if (r != 0)
 		return -1;
 	return reply_complete(lr);		/* 0: more lines to read */
 }
@@ -996,7 +1296,13 @@ write_all(int fd, const char *buf, size_t len)
 	return (ssize_t)off;
 }
 
-static void
+/*
+ * JQ-02: an empty queue means nothing is in flight, so the command is
+ * written now; a write failure is returned to the poster (which still
+ * owns and frees the job, and gets no callback).  Otherwise it waits
+ * behind the in-flight command and job_next sends it after the reply.
+ */
+static int
 job_post(struct spmif_handle *h, struct spmif_job *job)
 {
 	ssize_t ret;
@@ -1006,13 +1312,19 @@ job_post(struct spmif_handle *h, struct spmif_job *job)
 		if (ret == -1) {
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			     "write: %s\n", strerror(errno));
-			rc_free(job);
-			return;
+			return -1;
 		}
 	}
 	job_put(h, job);
+	return 0;
 }
 
+/*
+ * JQ-02: a failed send of the next queued command leaves it at the head;
+ * the broken connection then fails the next read, and the owner tears
+ * the session down (spmif_clean), which settles every queued job once.
+ * The command is never resent on the same connection.
+ */
 static void
 job_next(struct spmif_handle *h)
 {
@@ -1050,6 +1362,13 @@ job_get(struct spmif_handle *h)
 	return job;
 }
 
+/*
+ * JQ-03: cancellation detaches the owner (no callback, tag dropped); the
+ * command stays queued and is still sent and its reply consumed, so the
+ * positional reply matching for later jobs is preserved.  It does not
+ * retract an operation spmd may already have performed.
+ * JQ-04: the queue is owned by the single iked/kinkd event-loop thread.
+ */
 static int
 job_cancel(struct spmif_handle *h, void *tag)
 {
@@ -1116,9 +1435,16 @@ lr_read(struct linereader *lr, int fd)
 		    "%s read buffer exhausted\n", lr->id_string);
 		return 1;
 	}
-	ret = read(fd, lr->next, remlen);
+	/* LR-03: EINTR is retried; would-block (non-blocking socket or
+	 * SO_RCVTIMEO) keeps all buffered state and is reported apart from
+	 * EOF and real errors, which are terminal for the session */
+	do
+		ret = read(fd, lr->next, remlen);
+	while (ret == -1 && errno == EINTR);
 	switch (ret) {
 	case -1:
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return LR_WOULDBLOCK;
 		plog(PLOG_INTERR, PLOGLOC, NULL,
 		    "%s: read: %s\n", lr->id_string, strerror(errno));
 		return 1;

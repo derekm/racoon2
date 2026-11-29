@@ -192,7 +192,7 @@ spmif_lr_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo \
 	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
 	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
-spmif_lr_test_LDFLAGS = -Wl,--wrap=write
+spmif_lr_test_LDFLAGS = -Wl,--wrap=write -Wl,--wrap=read
 
 # cfcopy_test exercises the lib/cfsetup.c configuration deep-copy and
 # destructor paths (Hermes review pass 2026-11-28: DC-01..03, ID-01, AL-01,
