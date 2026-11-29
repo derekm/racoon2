@@ -35,6 +35,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
+#include <unistd.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #include "racoon.h"
 #include "plog.h"
@@ -1174,6 +1177,67 @@ main(int argc, char *argv[])
 		ck(!ikev2_need_cookie(NULL), "cookie: no conf -> not required");
 		rcf_default_head = saved;
 	}
+
+#ifdef IKEV1
+	/*
+	 * HERMES_IKE_VERSION_CONFIG Q2/Q5: the IKEv1 responder honors
+	 * acceptable_kmp; an ikev1 clause alone is not enough when the
+	 * remote's acceptable_kmp lists only ikev2.
+	 */
+	{
+		char dir[] = "/tmp/notifytest.XXXXXX", path[64];
+		FILE *f;
+		struct sockaddr_in sin;
+		struct rcf_remote *rm;
+		static const struct { const char *ip; int ok; const char *what; } vc[] = {
+			{ "192.0.2.1", 0, "acceptable_kmp { ikev2; } + ikev1 clause: refused" },
+			{ "192.0.2.2", 1, "acceptable_kmp { ikev1; }: accepted" },
+			{ "192.0.2.3", 1, "no acceptable_kmp + ikev1 clause: accepted" },
+			{ "192.0.2.4", 1, "acceptable_kmp { ikev2; ikev1; }: accepted" },
+			{ "192.0.2.9", 0, "no matching remote, no default: refused" },
+		};
+		unsigned vi;
+
+		if (mkdtemp(dir) == NULL) {
+			ck(0, "ikev1 responder: mkdtemp");
+		} else {
+			snprintf(path, sizeof(path), "%s/v.conf", dir);
+			f = fopen(path, "w");
+			fputs(
+			    "remote a { acceptable_kmp { ikev2; };\n"
+			    "  ikev1 { peers_ipaddr \"192.0.2.1\"; };\n"
+			    "  ikev2 { peers_ipaddr \"192.0.2.1\"; }; };\n"
+			    "remote b { acceptable_kmp { ikev1; };\n"
+			    "  ikev1 { peers_ipaddr \"192.0.2.2\"; }; };\n"
+			    "remote c { ikev1 { peers_ipaddr \"192.0.2.3\"; }; };\n"
+			    "remote d { acceptable_kmp { ikev2; ikev1; };\n"
+			    "  ikev1 { peers_ipaddr \"192.0.2.4\"; };\n"
+			    "  ikev2 { peers_ipaddr \"192.0.2.4\"; }; };\n", f);
+			fclose(f);
+			ck(rcf_read(path, 0) == 0, "ikev1 responder: config parses");
+			for (vi = 0; vi < sizeof(vc) / sizeof(vc[0]); vi++) {
+				char what[128];
+
+				memset(&sin, 0, sizeof(sin));
+				sin.sin_family = AF_INET;
+#ifdef HAVE_SA_LEN
+				sin.sin_len = sizeof(sin);
+#endif
+				sin.sin_port = htons(500);
+				inet_pton(AF_INET, vc[vi].ip, &sin.sin_addr);
+				rm = ikev1_responder_rmconf((struct sockaddr *)&sin);
+				snprintf(what, sizeof(what), "ikev1 responder: %s",
+				    vc[vi].what);
+				ck((rm != NULL) == vc[vi].ok, what);
+				if (rm)
+					rcf_free_remote(rm);
+			}
+			rcf_clean();
+			unlink(path);
+			rmdir(dir);
+		}
+	}
+#endif
 
 	if (fails) {
 		printf("notifytest: %d FAILURE(S)\n", fails);

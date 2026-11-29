@@ -941,6 +941,44 @@ isakmp_ph1begin_i(struct rcf_remote *rmconf,
 	return 0;
 }
 
+/*
+ * Responder configuration for a new IKEv1 phase 1 from remote, or NULL
+ * (logged).  HERMES_IKE_VERSION_CONFIG Q2/Q5: besides an ikev1 clause the
+ * remote's acceptable_kmp (own or inherited) must allow ikev1
+ * (ikev1_remote_speaks_ikev1).  A remote with "acceptable_kmp { ikev2; }"
+ * and a leftover ikev1 clause used to answer IKEv1 as a responder, and
+ * the IKEv1 deprecation gate skips such remotes because they do not
+ * speak IKEv1.
+ */
+struct rcf_remote *
+ikev1_responder_rmconf(struct sockaddr *remote)
+{
+	struct rcf_remote *rmconf;
+
+	rmconf = getrmconf(remote);
+	if (rmconf == NULL) {
+		plog(PLOG_PROTOERR, PLOGLOC, 0,
+		     "couldn't find " "configuration.\n");
+		return NULL;
+	}
+	if (rmconf->ikev1 == NULL) {
+		plog(PLOG_PROTOERR, PLOGLOC, 0,
+		     "received IKEv1 request but no IKEv1 configuration for peer %s\n",
+		     rc_vmem2str(rmconf->rm_index));
+		rcf_free_remote(rmconf);
+		return NULL;
+	}
+	if (!ikev1_remote_speaks_ikev1(rmconf)) {
+		plog(PLOG_PROTOERR, PLOGLOC, 0,
+		     "received IKEv1 request but acceptable_kmp of peer %s "
+		     "does not list ikev1\n",
+		     rc_vmem2str(rmconf->rm_index));
+		rcf_free_remote(rmconf);
+		return NULL;
+	}
+	return rmconf;
+}
+
 /* new negotiation of phase 1 for responder */
 static int
 isakmp_ph1begin_r(rc_vchar_t *msg, struct sockaddr *remote,
@@ -955,19 +993,9 @@ isakmp_ph1begin_r(rc_vchar_t *msg, struct sockaddr *remote,
 #endif
 
 	/* look for my configuration */
-	rmconf = getrmconf(remote);
-	if (rmconf == NULL) {
-		plog(PLOG_PROTOERR, PLOGLOC, 0,
-		     "couldn't find " "configuration.\n");
+	rmconf = ikev1_responder_rmconf(remote);
+	if (rmconf == NULL)
 		return -1;
-	}
-	if (rmconf->ikev1 == NULL) {
-		plog(PLOG_PROTOERR, PLOGLOC, 0,
-		     "received IKEv1 request but no IKEv1 configuration for peer %s\n",
-		     rc_vmem2str(rmconf->rm_index));
-		rcf_free_remote(rmconf);
-		return -1;
-	}
 
 	/* check to be acceptable exchange type */
 	if (etype != ikev1_conf_exmode_to_isakmp(rmconf)) {
