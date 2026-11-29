@@ -98,6 +98,14 @@ static struct rcs_addrmacro {
 
 /*
  * check if the string is the macros
+ *
+ * HERMES_ADDRESS_MACRO_SOURCE_NOTES AM-03, macro grammar shared with
+ * rcs_getaddrlistbymacro(): NAME or NAME%IFNAME, split at the LAST '%'
+ * when IFNAME is nonempty; NAME must be exactly a table entry.  So a
+ * trailing '%' stays part of NAME, "A%b%c" means NAME "A%b" (no macro),
+ * and a string with an embedded NUL byte is never a macro.
+ * Returns 1 macro, 0 not a macro, -1 allocation failure (so a caller can
+ * tell "literal" from "could not decide").
  */
 int
 rcs_is_addrmacro(const rc_vchar_t *m)
@@ -105,8 +113,10 @@ rcs_is_addrmacro(const rc_vchar_t *m)
 	char *buf, *p;
 	struct rcs_addrmacro *mx;
 
+	if (m == NULL || m->v == NULL || memchr(m->v, '\0', m->l) != NULL)
+		return 0;
 	if ((buf = rc_malloc(m->l + 1)) == NULL)
-		return 0;	/* XXX error! */
+		return -1;
 	memcpy(buf, m->v, m->l);
 	buf[m->l] = '\0';
 
@@ -174,6 +184,11 @@ rcs_getaddrlistbymacro(const rc_vchar_t *m, struct rc_addrlist **al0)
 	size_t mname_len = 0;
 	int mname_allocated = 0;
 
+	/* AM-03: same grammar as rcs_is_addrmacro(); a NULL from the
+	 * expander (no eligible address, or enumeration failure, which the
+	 * expander logs) is EAI_FAIL; *al0 is written only on success */
+	if (m == NULL || m->v == NULL || memchr(m->v, '\0', m->l) != NULL)
+		return EAI_NONAME;
 	if ((buf = rc_malloc(m->l + 1)) == NULL)
 		return EAI_MEMORY;
 
@@ -280,78 +295,79 @@ rcs_exmacro_my_ip_ipv6(const char *ifname)
 	return getifaddrlist(AF_INET6, ifname);
 }
 
+/*
+ * HERMES_IPV6_MACRO_FILTERS VF-01/VF-04: keep the nodes of al for which
+ * keep() is true, in their original order, freeing every other node once;
+ * returns the new head (NULL when nothing is kept).  Kept nodes are not
+ * rebuilt, so family, address, port, prefix and IPv6 scope id survive
+ * unchanged (VF-03).  All traversal state is automatic (the former static
+ * pointers made each filter non-reentrant for no reason).
+ */
+static struct rc_addrlist *
+filter_addrlist(struct rc_addrlist *al,
+    int (*keep)(const struct sockaddr *))
+{
+	struct rc_addrlist *head = NULL, **tailp = &head, *a, *next;
+
+	for (a = al; a; a = next) {
+		next = a->next;
+		a->next = NULL;
+		if (a->type == RCT_ADDR_INET && a->a.ipaddr != NULL &&
+		    keep(a->a.ipaddr)) {
+			*tailp = a;
+			tailp = &a->next;
+		} else
+			free_addrlist(a);
+	}
+	return head;
+}
+
+/*
+ * VF-02: MY_IPV6_GLOBAL is an exclusion policy, not a routability test:
+ * it drops link-local, site-local (deprecated), multicast, loopback,
+ * IPv4-compatible, IPv4-mapped and unspecified addresses and keeps every
+ * other IPv6 unicast address.  Unique-local fc00::/7 is kept: RFC 4193
+ * section 3.3 gives it global scope.  Tentative/duplicate addresses are
+ * dropped earlier by the interface enumeration (getifaddrlist), not here.
+ */
+static int
+keep_v6_global(const struct sockaddr *sa)
+{
+	const struct in6_addr *in6;
+
+	if (sa->sa_family != AF_INET6)
+		return 0;
+	in6 = &((const struct sockaddr_in6 *)(const void *)sa)->sin6_addr;
+	return !(IN6_IS_ADDR_LINKLOCAL(in6) ||
+	    IN6_IS_ADDR_SITELOCAL(in6) ||
+	    IN6_IS_ADDR_MULTICAST(in6) ||
+	    IN6_IS_ADDR_LOOPBACK(in6) ||
+	    IN6_IS_ADDR_V4COMPAT(in6) ||
+	    IN6_IS_ADDR_V4MAPPED(in6) ||
+	    IN6_IS_ADDR_UNSPECIFIED(in6));
+}
+
+static int
+keep_v6_linklocal(const struct sockaddr *sa)
+{
+	if (sa->sa_family != AF_INET6)
+		return 0;
+	return IN6_IS_ADDR_LINKLOCAL(
+	    &((const struct sockaddr_in6 *)(const void *)sa)->sin6_addr);
+}
+
 static struct rc_addrlist *
 rcs_exmacro_my_ip_ipv6_global(const char *ifname)
 {
-	static struct rc_addrlist *al, *a, *next, *prev, *head;
-	struct sockaddr_in6 *sin6;
-
-	if ((al = getifaddrlist(AF_INET6, ifname)) == NULL)
-		return NULL;
-
-	head = NULL;
-	prev = NULL;
-	for (a = al; a; a = next) {
-		next = a->next;
-		sin6 = (void *)a->a.ipaddr;
-		if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) ||
-		    IN6_IS_ADDR_SITELOCAL(&sin6->sin6_addr) ||
-		    IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr) ||
-		    IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) ||
-		    IN6_IS_ADDR_V4COMPAT(&sin6->sin6_addr) ||
-		    IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr) ||
-		    IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
-			free_addrlist(a);
-			a = NULL;
-			if (prev)
-				prev->next = NULL;
-			continue;
-		}
-		if (prev == NULL) {
-			head = a;
-			prev = a;
-			prev->next = NULL;
-			continue;
-		}
-		prev->next = a;
-		prev = a;
-	}
-
-	return head;
+	return filter_addrlist(getifaddrlist(AF_INET6, ifname),
+	    keep_v6_global);
 }
 
 static struct rc_addrlist *
 rcs_exmacro_my_ip_ipv6_linklocal(const char *ifname)
 {
-	static struct rc_addrlist *al, *a, *next, *prev, *head;
-	struct sockaddr_in6 *sin6;
-
-	if ((al = getifaddrlist(AF_INET6, ifname)) == NULL)
-		return NULL;
-
-	head = NULL;
-	prev = NULL;
-	for (a = al; a; a = next) {
-		next = a->next;
-		sin6 = (void *)a->a.ipaddr;
-		if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
-			free_addrlist(a);
-			a = NULL;
-			if (prev)
-				prev->next = NULL;
-			continue;
-		}
-		if (prev == NULL) {
-			head = a;
-			prev = a;
-			prev->next = NULL;
-			continue;
-		}
-		prev->next = a;
-		prev = a;
-	}
-
-	return head;
+	return filter_addrlist(getifaddrlist(AF_INET6, ifname),
+	    keep_v6_linklocal);
 }
 
 static struct rc_addrlist *
@@ -398,12 +414,14 @@ rcs_exmacro_ip_unspecified(const char *ifname)
 		new->port = ntohs(*prt);
 		new->prefixlen = 128;
 		if ((new->a.ipaddr = rcs_sadup(ap->ai_addr)) == NULL) {
+			rc_free(new);	/* not linked yet */
 			goto nomemory;
 		}
 		*lastap = new;
 		lastap = &new->next;
 	}
 	freeaddrinfo(ai);
+	ai = NULL;	/* "out" must not free it again */
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_DGRAM;
@@ -427,6 +445,7 @@ rcs_exmacro_ip_unspecified(const char *ifname)
 		new->port = ntohs(*prt);
 		new->prefixlen = 32;
 		if ((new->a.ipaddr = rcs_sadup(ap->ai_addr)) == NULL) {
+			rc_free(new);	/* not linked yet */
 			goto nomemory;
 		}
 		*lastap = new;
@@ -439,7 +458,8 @@ nomemory:
 	plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
 out:
 	rcs_free_addrlist(new_head);
-	freeaddrinfo(ai);
+	if (ai != NULL)
+		freeaddrinfo(ai);
 	return NULL;
 }
 
@@ -862,16 +882,18 @@ suitable_ifaddr6(const char *ifname, const struct sockaddr *ifaddr)
 
 /*
  * like getaddrinfo(), it return a addrlist structure.
- * "flag" selects the expected node type / expansion behavior:
- *   RCT_ADDR_INET : expand the string to an internet address (default).
- *   RCT_ADDR_MACRO: the string must be a macro name; it is stored as a
- *                   RCT_ADDR_MACRO node without expanding.
- *   RCT_ADDR_FQDN  : a non-numeric, non-macro hostname is stored as a
- *                    RCT_ADDR_FQDN string node without expanding.
- * A recognizable numeric address or macro name is canonicalized to
- * RCT_ADDR_INET / RCT_ADDR_MACRO regardless of flag; only a hostname that
- * cannot be parsed numerically becomes an RCT_ADDR_FQDN string node.
- * if the flag set 0, then it interprets the flag as RCT_ADDR_INET.
+ *
+ * HERMES_ADDRESS_PARSING_SOURCE_NOTES AS-03/AS-05 contract, by flag:
+ *   numeric IPv4/IPv6 text -> RCT_ADDR_INET node(s) for every flag;
+ *   a macro name (rcs_is_addrmacro grammar):
+ *     RCT_ADDR_INET (or 0)   -> expanded to RCT_ADDR_INET nodes;
+ *     RCT_ADDR_FQDN/MACRO    -> one RCT_ADDR_MACRO node, not expanded;
+ *   any other text:
+ *     RCT_ADDR_FQDN          -> one RCT_ADDR_FQDN string node (no lookup);
+ *     RCT_ADDR_INET/MACRO    -> EAI_NONAME (no DNS lookup is made).
+ * "/N" sets the prefix (bounded per family) and portstr the port of every
+ * node.  Any other flag value is EAI_BADFLAGS.  *al0 is written only on
+ * success; on any failure it is left as the caller had it.
  */
 int
 rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
@@ -880,7 +902,7 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 	struct rc_addrlist *new_head = 0, *new = 0, **lastap, *p;
 	struct addrinfo hints, *ai = 0, *ap;
 	char *addrstr = 0, *mp, *prefstr = 0;
-	int prefixlen = 0;
+	int prefixlen = 0, have_prefix = 0;
 	rc_vchar_t *vaddr = 0;
 	int nport;
 	char portstr[15];
@@ -888,6 +910,9 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 
 	if (flag == 0)
 		flag = RCT_ADDR_INET;
+	if (flag != RCT_ADDR_INET && flag != RCT_ADDR_FQDN &&
+	    flag != RCT_ADDR_MACRO)
+		return EAI_BADFLAGS;
 
 	/*
 	 * copy addrstr0 to new buffer for future modification,
@@ -917,6 +942,7 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 			return EAI_FAIL;
 		}
 		prefixlen = (int)pl;
+		have_prefix = 1;	/* prefstr points into addrstr */
 	}
 
 	/* extend the port string */
@@ -931,40 +957,46 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 		rc_free(addrstr);
 		return EAI_MEMORY;
 	}
-	if (rcs_is_addrmacro(vaddr)) {
+	switch (rcs_is_addrmacro(vaddr)) {
+	case -1:
+		rc_vfree(vaddr);
+		rc_free(addrstr);
+		return EAI_MEMORY;
+	case 0:
+		break;
+	default:
 		rc_free(addrstr);
 		switch (flag) {
 		case RCT_ADDR_INET:
-			/* extend the macro */
-			error = rcs_getaddrlistbymacro(vaddr, al0);
+			/* extend the macro into a local list; publish on
+			 * success only (AS-05) */
+			error = rcs_getaddrlistbymacro(vaddr, &new_head);
 			rc_vfree(vaddr);
 			if (error != 0)
 				return error;
-			for (p = *al0; p; p = p->next) {
+			for (p = new_head; p; p = p->next) {
 				in_port_t *prt;
 				int pfam = p->a.ipaddr ? p->a.ipaddr->sa_family : AF_UNSPEC;
 				p->port = nport;
 				/* AS-01: family-specific prefix bound on each expanded
 				 * macro result, mirroring the numeric path */
-				if (prefstr &&
+				if (have_prefix &&
 				    prefixlen > (pfam == AF_INET6 ? 128 : 32)) {
-					rcs_free_addrlist(*al0);
-					*al0 = 0;
+					rcs_free_addrlist(new_head);
 					return EAI_FAIL;
 				}
 				p->prefixlen = prefixlen;
 
 				prt = rcs_getsaport(p->a.ipaddr);
 				if (prt == NULL) {
-					rcs_free_addrlist(*al0);
-					*al0 = 0;
+					rcs_free_addrlist(new_head);
 					return EAI_FAMILY;
 				}
 				*prt = htons(nport);
 			}
+			*al0 = new_head;
 			return 0;
-		default:
-			/* XXX or should it be error ? */
+		default:	/* flag validated above */
 		case RCT_ADDR_FQDN:
 		case RCT_ADDR_MACRO:
 			/* just set the macro as is */
@@ -980,8 +1012,8 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 			return 0;
 		}
 		/*NOTREACHED*/
-	} else
-		rc_vfree(vaddr);
+	}
+	rc_vfree(vaddr);
 
 	/* the caller expected the string is a macro */
 	if (flag == RCT_ADDR_MACRO) {
@@ -1043,7 +1075,7 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
 			return EAI_FAMILY;
 		}
 		new->port = ntohs(*rcs_getsaport(ap->ai_addr));
-		if (prefstr) {
+		if (have_prefix) {
 			/* AS-01: enforce the family-specific prefix bound */
 			if (prefixlen > (fam == AF_INET6 ? 128 : 32)) {
 				rc_free(new);	/* AS-04 */

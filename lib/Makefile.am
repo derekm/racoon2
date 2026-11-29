@@ -243,6 +243,20 @@ rc_net_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 rc_net_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location -Wl,--wrap=calloc
 
+# rc_netmacro_test #includes lib/rc_net.c: macro NAME[%IFNAME] grammar
+# (AM-03), rcs_getaddrlist flag x input matrix and *al0-on-failure contract
+# with a malloc failure sweep (AS-03/05, --wrap=malloc), and the IPv6 macro
+# filters' classification/scope/list-shape invariants (VF-01..04).  Only
+# IP_ANY is expanded; no interface or kernel state is touched.
+TESTS += rc_netmacro_test
+check_PROGRAMS += rc_netmacro_test
+rc_netmacro_test_SOURCES = rc_netmacro_test.c
+rc_netmacro_test_LDADD = vmbuf.lo rc_type.lo rc_str.lo if_spmd.lo \
+	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
+	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
+	$(LTLIBOBJS) -lpcap -lpthread
+rc_netmacro_test_LDFLAGS = -Wl,--wrap=malloc
+
 # strl_fallback_test (HERMES_STRLCAT_FALLBACK CAT-01..03, STRLCPY_FALLBACK
 # SC-01/03) #includes lib/strlcat.c and lib/strlcpy.c under test-only names
 # so the compatibility fallbacks are exercised even where libc provides
