@@ -2806,19 +2806,36 @@ rcf_fix_next_header_including(struct cf_list *head, void *dst0)
 	return 0;
 }
 
+/*
+ * Convert an upper-layer / next-header protocol: a number (strtol base 0,
+ * so decimal, 0-octal and 0x-hex as before) in the IP protocol domain
+ * 0..255, the word "any" (RC_PROTO_ANY), or a protocols(5) name.
+ * *num is written only on success (HERMES_PROTOCOL_NUMBER_PARSING
+ * PROTO-01/02): empty text, trailing garbage after digits, out-of-range
+ * or overflowing numbers and unknown names fail without touching it.
+ */
 int
 rcf_setproto(rc_vchar_t *proto, int *num)
 {
 	struct protoent *pe;
 	const char *name;
 	char *bp;
+	long v;
 
 	name = rc_vmem2str(proto);
 	if (name == NULL)
 		return -1;	/* scratch OOM: no proto name (RB-03) */
-	*num = (int)strtol(name, &bp, 0);
-	if (*bp == '\0')
+	if (*name == '\0')
+		return -1;	/* PROTO-01: no digits is not zero */
+	errno = 0;
+	v = strtol(name, &bp, 0);
+	if (bp != name && *bp == '\0') {
+		/* PROTO-01: fully numeric; range-check before narrowing */
+		if (errno == ERANGE || v < 0 || v > 255)
+			return -1;
+		*num = (int)v;
 		return 0;
+	}
 
 	/* assuming it is a string */
 	if (strcmp("any", name) == 0) {
@@ -2826,6 +2843,8 @@ rcf_setproto(rc_vchar_t *proto, int *num)
 		return 0;
 	}
 	if ((pe = getprotobyname(name)) == NULL)
+		return -1;
+	if (pe->p_proto < 0 || pe->p_proto > 255)
 		return -1;
 	*num = pe->p_proto;
 

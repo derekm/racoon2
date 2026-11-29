@@ -34,6 +34,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <netdb.h>
 #include <sys/socket.h>
 
 #include "racoon.h"
@@ -448,6 +449,75 @@ static void sweep_read(const char *path)
 	CHECK(leaks == 0, "oom: rcf_read failure paths leak nothing (IPC-01, SA-01, alglist)");
 }
 
+/*
+ * PROTO-01..03 (HERMES_PROTOCOL_NUMBER_PARSING): the static rcf_setproto
+ * through its real upper_layer_protocol caller (selector parse).  getprotobyname is wrapped to a controlled
+ * fixture so no result depends on the host's /etc/protocols.
+ */
+struct protoent *__wrap_getprotobyname(const char *name)
+{
+	static char pname[] = "r2proto";
+	static char *aliases[] = { NULL };
+	static struct protoent pe = { pname, aliases, 200 };
+	static struct protoent bad = { pname, aliases, 300 };
+
+	if (strcmp(name, "r2proto") == 0)
+		return &pe;
+	if (strcmp(name, "r2wide") == 0)
+		return &bad;
+	return NULL;
+}
+
+static void test_proto(void)
+{
+	static const struct { const char *in; int ok; int val; } pc[] = {
+		{ "0", 1, 0 }, { "6", 1, 6 }, { "255", 1, 255 },
+		{ "0x11", 1, 17 }, { "021", 1, 17 },	/* base 0 kept (PROTO-03) */
+		{ " 17", 1, 17 },			/* strtol leading space */
+		{ "any", 1, RC_PROTO_ANY }, { "r2proto", 1, 200 },
+		{ "", 0, 0 }, { " ", 0, 0 }, { "256", 0, 0 }, { "-1", 0, 0 },
+		{ "-2", 0, 0 }, { "99999999999999999999", 0, 0 },
+		{ "2147483648", 0, 0 }, { "6x", 0, 0 }, { "0x", 0, 0 },
+		{ "nosuchproto", 0, 0 }, { "r2wide", 0, 0 }, { "ANY", 0, 0 },
+	};
+	char what[96];
+	unsigned i;
+	int r;
+
+	/* real caller: selector upper_layer_protocol */
+	{
+		static const char *fmt =
+		"remote p_rm { acceptable_kmp { ikev2; }; ikev2 { passive on; }; };\n"
+		"selector p_sel { direction outbound; src \"10.0.0.0/24\";\n"
+		"	dst \"10.0.1.0/24\"; upper_layer_protocol \"%s\";\n"
+		"	policy_index p_pol; };\n"
+		"policy p_pol { action auto_ipsec; remote_index p_rm;\n"
+		"	ipsec_mode transport; ipsec_index { p_ips; }; ipsec_level require; };\n"
+		"ipsec p_ips { sa_index p_esp; };\n"
+		"sa p_esp { sa_protocol esp; esp_enc_alg { aes128_cbc; };\n"
+		"	esp_auth_alg { hmac_sha2_256; }; };\n";
+		char body[1024];
+		long before = live_now();
+
+		for (i = 0; i < sizeof(pc) / sizeof(pc[0]); i++) {
+			struct rcf_selector *sl = NULL;
+			int ok;
+
+			snprintf(body, sizeof(body), fmt, pc[i].in);
+			r = rcf_read(write_conf("proto.conf", body), 0);
+			ok = r == 0 && rcf_get_selector("p_sel", &sl) == 0 &&
+			    sl && sl->upper_layer_protocol == pc[i].val;
+			if (sl)
+				rcf_free_selector(sl);
+			rcf_clean();
+			snprintf(what, sizeof(what), "proto config: \"%s\" %s",
+			    pc[i].in, pc[i].ok ? "selects it" : "rejected");
+			CHECK(pc[i].ok ? ok : r != 0, what);
+		}
+		CHECK(live_now() == before, "proto config: rejection leaks nothing");
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -470,6 +540,7 @@ main(int argc, char **argv)
 	rcf_clean();
 	test_reject_dup_sa();
 	test_bad_second_element();
+	test_proto();
 	if (getenv("CFCOPY_READ_N")) {	/* debug: one injected read, then LSan */
 		static void *snap[TRK_SLOTS];
 		unsigned i;
@@ -490,7 +561,8 @@ main(int argc, char **argv)
 	{ char b[300]; snprintf(b, sizeof(b), "%s/dup.conf", g_dir); unlink(b);
 	  snprintf(b, sizeof(b), "%s/ok2.conf", g_dir); unlink(b);
 	  snprintf(b, sizeof(b), "%s/bad1.conf", g_dir); unlink(b);
-	  snprintf(b, sizeof(b), "%s/bad2.conf", g_dir); unlink(b); }
+	  snprintf(b, sizeof(b), "%s/bad2.conf", g_dir); unlink(b);
+	  snprintf(b, sizeof(b), "%s/proto.conf", g_dir); unlink(b); }
 	rmdir(g_dir);
 	printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
 	return g_failures ? 1 : 0;

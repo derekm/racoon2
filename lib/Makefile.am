@@ -211,7 +211,8 @@ cfcopy_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 cfcopy_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
-	-Wl,--wrap=strdup -Wl,--wrap=free -Wl,--wrap=rcf_parse
+	-Wl,--wrap=strdup -Wl,--wrap=free -Wl,--wrap=rcf_parse \
+	-Wl,--wrap=getprotobyname
 
 # rc_net_test exercises lib/rc_net.c comparators and mask builders with
 # synthetic lists (CM-01..CM-04): rcs_addrlist_cmp multiset symmetry and
