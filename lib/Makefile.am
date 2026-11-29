@@ -162,6 +162,19 @@ addresspool_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 addresspool_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free
 
+# plog_test exercises lib/plog.c (HERMES_LOGGING LG-01..04): exact headers
+# for every tag and the unknown-tag fallback (no read past ptab), header
+# release on every plogdump allocation failure, wrap-safe dump sizing,
+# setmode/clean lifecycle without double free, and four threads logging
+# and dumping concurrently with per-thread message integrity (the plog
+# path no longer touches the unlocked rbuf ring).  --wrap=malloc/free
+# for fault injection; output disabled.  No kernel state touched.
+TESTS += plog_test
+check_PROGRAMS += plog_test
+plog_test_SOURCES = plog_test.c
+plog_test_LDADD = plog.lo rbuf.lo vmbuf.lo $(LTLIBOBJS) -lpthread
+plog_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=free
+
 # cfcopy_test exercises the lib/cfsetup.c configuration deep-copy and
 # destructor paths (Hermes review pass 2026-11-28: DC-01..03, ID-01, AL-01,
 # PK-01, SCOPY-01/02, HS-01/02, HP-01/02, IPC-01/02, SA-01 and the kmp copy

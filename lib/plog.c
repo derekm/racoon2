@@ -58,8 +58,34 @@
 #include <ctype.h>
 #include <err.h>
 #include <inttypes.h>
+#include <stdint.h>
 
 #include "racoon.h"
+
+/*
+ * HERMES_LOGGING LG-02: crypto/EAP worker threads log (dh.c error paths
+ * and IF_TRACE plogdump, ikev2_radius_exchange), so nothing on the plog
+ * path may use the process-global, unlocked rbuf scratch ring: a worker's
+ * rbuf_getvb() frees a slot the main loop may still be formatting into.
+ * Location strings, message bodies and hex dumps live in per-thread
+ * storage instead.  The pointer plog()/plogv()/plogdump() return (no
+ * caller uses it) stays valid until the next log call on the same thread;
+ * for plogdump() it is the rendering truncated to PLOG_MSGLEN (the full
+ * dump goes to the sinks from a heap buffer freed before returning, so a
+ * worker thread exiting leaks nothing).
+ */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+    !defined(__STDC_NO_THREADS__)
+#define PLOG_TLS _Thread_local
+#else
+#define PLOG_TLS __thread
+#endif
+#define PLOG_MSGLEN	1024	/* >= the largest rbuf lbuf any daemon used */
+#define PLOG_LOCLEN	256
+#define PLOG_LOCNUM	4	/* PLOGLOC may be evaluated in nested calls */
+static PLOG_TLS char plog_msgbuf[PLOG_MSGLEN];
+static PLOG_TLS char plog_locbuf[PLOG_LOCNUM][PLOG_LOCLEN];
+static PLOG_TLS unsigned plog_locidx;
 
 static char *progname = NULL;
 static int default_logmode = RCT_LOGMODE_NORMAL;
@@ -102,7 +128,9 @@ plog_getheader(int tag, const char *location)
 	}
 
 	/* "[%s]: %s: " */
-	tlen = strlen(ptab[n].name) + 4 + strlen(location) + 2 + 1;
+	/* LG-01: size from the selected name; for an unknown tag n is
+	 * ARRAYLEN(ptab) and ptab[n] is past the end of the table */
+	tlen = strlen(name) + 4 + strlen(location) + 2 + 1;
 	if ((buf = rc_malloc(tlen)) == NULL)
 		return NULL;
 	p = buf;
@@ -241,41 +269,35 @@ plogv(int tag, const char *location, struct rc_log *plg,
 {
 	char *header;
 	size_t hlen;
-	rc_vchar_t *rbuf;
+	char *buf = plog_msgbuf;	/* per-thread (LG-02) */
+	const size_t buflen = sizeof(plog_msgbuf);
 
 	if (!plog_need_logging(tag, plg))
 		return NULL;
 
 	if ((header = plog_getheader(tag, location)) == NULL)
 		return NULL;
-	rbuf = rbuf_getlb();
-	if (rbuf == NULL) {
-		/* scratch ring exhausted (OOM): drop the message rather than
-		 * dereference a NULL getter return (RB-03). */
-		rc_free(header);
-		return NULL;
-	}
-	hlen = snprintf(rbuf->v, rbuf->l, "%s", header);
+	hlen = snprintf(buf, buflen, "%s", header);
 	rc_free(header);
-	if (hlen >= rbuf->l)
+	if (hlen >= buflen)
 		return NULL;
 #ifdef BROKEN_PRINTF
 	{
 		char *p;
-		rc_vchar_t *buf;
-		buf = rbuf_getlb();
-		strlcpy(buf->v, fmt, buf->l);
-		fmt = buf->v;
+		static PLOG_TLS char fbuf[PLOG_MSGLEN];
+		strlcpy(fbuf, fmt, sizeof(fbuf));
+		fmt = fbuf;
 		while ((p = strstr(fmt, "%z")) != NULL)
 			p[1] = 'l';
 	}
 #endif
-	vsnprintf(rbuf->s + hlen, rbuf->l - hlen, fmt, ap);
+	/* LG-05: an over-long body is truncated to the buffer, by design */
+	vsnprintf(buf + hlen, buflen - hlen, fmt, ap);
 
 	if (do_output)
-		plog_output(tag, plg, rbuf->v);
+		plog_output(tag, plg, buf);
 
-	return rbuf->v;
+	return buf;
 }
 
 char *
@@ -284,24 +306,28 @@ plogdump(int tag, const char *location, struct rc_log *plg,
 {
 	char *header;
 	caddr_t data_buf;
-	size_t i, j, data_buflen;
-	rc_vchar_t *rbuf;
+	size_t i, j, data_buflen, outlen;
 	size_t reslen, len;
-	char *p;
+	char *p, *out;
 
 	if (!plog_need_logging(tag, plg))
-		return NULL;
-
-	if ((header = plog_getheader(tag, location)) == NULL)
 		return NULL;
 
 	/*
 	 * 2 words a bytes + 1 space each 4 bytes +
 	 *     1 newline each 32 bytes + 2 newline + '\0'
+	 * LG-03: reject a length whose size arithmetic would wrap (< 3x).
 	 */
-	data_buflen = (datalen * 2) + (datalen / 4) + (datalen / 32) + 3;
-	if ((data_buf = rc_malloc(data_buflen)) == NULL)
+	if (datalen > (SIZE_MAX - 3) / 3)
 		return NULL;
+	data_buflen = (datalen * 2) + (datalen / 4) + (datalen / 32) + 3;
+
+	if ((header = plog_getheader(tag, location)) == NULL)
+		return NULL;
+	if ((data_buf = rc_malloc(data_buflen)) == NULL) {
+		rc_free(header);	/* LG-03: was leaked */
+		return NULL;
+	}
 	i = 0;
 	j = 0;
 	while (j < datalen) {
@@ -320,33 +346,37 @@ plogdump(int tag, const char *location, struct rc_log *plg,
 		data_buf[i] = '\0';
 	}
 
-	rbuf = rbuf_getvb(strlen(header) + data_buflen + 1);
-	if (rbuf == NULL) {
-		/* scratch ring exhausted (OOM): drop the dump rather than
-		 * dereference a NULL getter return (RB-03). */
+	/* LG-02: a heap buffer owned by this thread, not an rbuf slot */
+	outlen = strlen(header) + data_buflen + 1;
+	if ((out = rc_malloc(outlen)) == NULL) {
 		rc_free(data_buf);
 		rc_free(header);
 		return NULL;
 	}
-	p = rbuf->v;
-	reslen = rbuf->l;
+	p = out;
+	reslen = outlen;
 	len = snprintf(p, reslen, "%s", header);
 	rc_free(header);
 	if (len >= reslen) {
 		rc_free(data_buf);
+		rc_free(out);
 		return NULL;
 	}
 	p += len;
 	reslen -= len;
 	len = snprintf(p, reslen, "%s", data_buf);
 	rc_free(data_buf);
-	if (len >= reslen)
+	if (len >= reslen) {
+		rc_free(out);
 		return NULL;
+	}
 
 	if (do_output)
-		plog_output(tag, plg, rbuf->v);
+		plog_output(tag, plg, out);
+	snprintf(plog_msgbuf, sizeof(plog_msgbuf), "%s", out);
+	rc_free(out);
 
-	return rbuf->v;
+	return plog_msgbuf;
 }
 
 void
@@ -361,7 +391,8 @@ plog_setmode(int logmode, const char *logfile, const char *pname,
 		default_logfile = logfile;
 
 	if (progname != NULL)
-		free(progname);
+		rc_free(progname);
+	progname = NULL;
 	if (pname) {
 		p = strrchr(pname, '/');
 		if (p)
@@ -390,17 +421,21 @@ plog_setmode(int logmode, const char *logfile, const char *pname,
 void
 plog_clean(void)
 {
+	/* LG-04: reset, so a later plog_setmode()/plog_clean() cannot free
+	 * the same pointer again */
 	if (progname != NULL)
 		rc_free(progname);
+	progname = NULL;
 }
 
 const char *
 plog_location(const char *file, int line, const char *func)
 {
-	rc_vchar_t *buf;
+	char *buf;
 	const char *f;
 
-	buf = rbuf_getlb();
+	/* LG-02: per-thread ring, never the shared rbuf scratch */
+	buf = plog_locbuf[plog_locidx++ % PLOG_LOCNUM];
 
 	f = strrchr(file, '/');
 	if (f)
@@ -409,9 +444,9 @@ plog_location(const char *file, int line, const char *func)
 		f = file;
 
 	if (func)
-		snprintf(buf->v, buf->l, "%s:%d:%s()", f, line, func);
+		snprintf(buf, PLOG_LOCLEN, "%s:%d:%s()", f, line, func);
 	else
-		snprintf(buf->v, buf->l, "%s:%d", f, line);
+		snprintf(buf, PLOG_LOCLEN, "%s:%d", f, line);
 
-	return buf->v;
+	return buf;
 }
