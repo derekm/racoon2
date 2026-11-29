@@ -2780,41 +2780,46 @@ rcf_fix_upper_layer_protocol(struct cf_list *head, void *dst0)
 	}
 	rc_vfree(proto);
 
+	/*
+	 * HERMES_SELECTOR_ULP_PARAMETERS: ICMP/ICMPv6 take "type [code]",
+	 * Mobility Header takes "type"; the values travel in the selector
+	 * src/dst port fields, which the backends hand to the kernel as the
+	 * 8-bit type/code (0 is the "any" wildcard of those fields).
+	 * ULP-01: each value is checked against 0..255 once, before (and
+	 * independently of) the address nodes it is stored into.
+	 * ULP-02: parameters for other protocols are accepted with a warning
+	 * and have no effect (historical syntax, kept).
+	 * ULP-03: rcf_fix_selector runs this after src/dst are fixed, and the
+	 * value is stored on every node of the (expanded) list.
+	 */
 	switch (dst->upper_layer_protocol) {
 	case IPPROTO_ICMP:
 	case IPPROTO_ICMPV6:
-		n = head->nextp->nexts;
-		if (!n)
-			break;
-		if (n->type != CFT_NUMBER)
-			return -1;
-		for (al = dst->src; al; al = al->next)
-			if (rcf_cvt_int(&al->port, n) == -1)
-				return -1;
-
-		n = n->nexts;
-		if (!n)
-			break;
-		if (n->type != CFT_NUMBER)
-			return -1;
-		for (al = dst->dst; al; al = al->next)
-			if (rcf_cvt_int(&al->port, n) == -1)
-				return -1;
-		break;
 	case IPPROTO_MH:
-		n = head->nextp->nexts;
-		if (!n)
-			break;
-		if (n->type != CFT_NUMBER)
-			return -1;
-		for (al = dst->src; al; al = al->next)
-			if (rcf_cvt_int(&al->port, n) == -1)
+	{
+		int v[2], nv = 0, maxv, i;
+
+		maxv = dst->upper_layer_protocol == IPPROTO_MH ? 1 : 2;
+		for (n = head->nextp->nexts; n && nv < maxv; n = n->nexts) {
+			if (n->type != CFT_NUMBER ||
+			    rcf_cvt_int(&v[nv], n) == -1 ||
+			    v[nv] < 0 || v[nv] > 255) {
+				plog(PLOG_INTERR, PLOGLOC, NULL,
+				    "ulp parameter must be 0..255 at %d in %s\n",
+				    head->lineno, head->file);
 				return -1;
-		if (n->nexts)
+			}
+			nv++;
+		}
+		if (n)
 			plog(PLOG_INTWARN, PLOGLOC, NULL,
 			     "spurious extra ulp parameter at %d in %s\n",
 			     head->lineno, head->file);
+		for (i = 0; i < nv; i++)
+			for (al = i == 0 ? dst->src : dst->dst; al; al = al->next)
+				al->port = v[i];
 		break;
+	}
 	default:
 		if (head->nextp->nexts)
 			plog(PLOG_INTWARN, PLOGLOC, NULL,

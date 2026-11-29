@@ -200,6 +200,8 @@ static const char CONF_OK[] =
 "		kmp_auth_method { psk; rsasig; };\n"
 "		pre_shared_key \"/nonexistent/cc.psk\";\n"
 "		mobility_role agent;\n"
+"		logmode debug;\n"
+"		logfile \"/nonexistent/cc.log\";\n"
 "		script { phase1_up \"/bin/first\";\n"
 "			 phase1_up \"/bin/up\";\n"
 "			 phase2_down \"/bin/down\"; };\n"
@@ -302,6 +304,24 @@ static void test_copy(void)
 	CHECK(k->script[SCRIPT_PHASE2_DOWN] &&
 	    strcmp(k->script[SCRIPT_PHASE2_DOWN], "/bin/down") == 0,
 	    "copy: phase2_down hook copied (HS-01)");
+	/* LCOPY-01: nested rc_log copied field by field, independently */
+	{
+		struct rcf_remote *rm2 = NULL;
+		CHECK(k->plog && k->plog->logmode == RCT_LOGMODE_DEBUG &&
+		    k->plog->logfile &&
+		    rc_vmemcmp(k->plog->logfile, rc_str2vmem("/nonexistent/cc.log")) == 0,
+		    "LCOPY-01: logmode and logfile copied exactly");
+		if (rcf_get_remotebyindex(idx, &rm2) == 0 && rm2 && rm2->ikev2 &&
+		    rm2->ikev2->plog) {
+			CHECK(rm2->ikev2->plog != k->plog &&
+			    rm2->ikev2->plog->logfile != k->plog->logfile,
+			    "LCOPY-01: each copy owns its rc_log and logfile");
+			rcf_free_remote(rm2);
+			CHECK(k->plog->logfile->l == strlen("/nonexistent/cc.log"),
+			    "LCOPY-01: freeing one copy leaves the other intact");
+		} else
+			CHECK(0, "LCOPY-01: second copy");
+	}
 	rcf_free_remote(rm);
 	rc_vfree(idx);
 }
@@ -615,6 +635,67 @@ static void test_duplicates(void)
 	{ char b[300]; snprintf(b, sizeof(b), "%s/dupname.conf", g_dir); unlink(b); }
 }
 
+/* ULP-01..03 (HERMES_SELECTOR_ULP_PARAMETERS) through the real grammar */
+static void test_ulp(void)
+{
+	static const struct {
+		const char *ulp; int before; int ok; int sport, dport;
+	} uc[] = {
+		{ "\"1\" 8 0", 0, 1, 8, 0 },		/* ICMP echo, code 0 */
+		{ "\"1\" 8 0", 1, 1, 8, 0 },		/* directive before src/dst */
+		{ "\"1\" 255 255", 0, 1, 255, 255 },
+		{ "\"1\" 0", 0, 1, 0, 0 },
+		{ "\"1\" 256", 0, 0, 0, 0 },
+		{ "\"1\" 8 256", 0, 0, 0, 0 },
+		{ "\"1\" -1", 0, 0, 0, 0 },
+		{ "\"1\" 4294967304", 0, 0, 0, 0 },	/* not int-representable */
+		{ "\"58\" 135", 0, 1, 135, 0 },		/* ICMPv6 type only */
+		{ "\"135\" 5", 0, 1, 5, 0 },		/* MH type -> src */
+		{ "\"135\" 5 6", 0, 1, 5, 0 },		/* extra ignored (warned) */
+		{ "\"135\" 300", 0, 0, 0, 0 },
+		{ "\"6\" 80", 0, 1, 0, 0 },		/* TCP: ignored (warned) */
+		{ "\"6\" 80 443", 0, 1, 0, 0 },
+	};
+	char body[1024], what[128], ulpline[96];
+	unsigned i;
+
+	for (i = 0; i < sizeof(uc) / sizeof(uc[0]); i++) {
+		struct rcf_selector *sl = NULL;
+		struct rc_addrlist *al;
+		int r, ok, n = 0;
+
+		snprintf(ulpline, sizeof(ulpline), "upper_layer_protocol %s;", uc[i].ulp);
+		snprintf(body, sizeof(body),
+		"remote u_rm { acceptable_kmp { ikev2; }; ikev2 { passive on; }; };\n"
+		"selector u_sel { direction outbound; %s\n"
+		"	src { \"10.0.0.1\"; \"10.0.0.2\"; }; dst { \"10.0.1.1\"; \"10.0.1.2\"; };\n"
+		"	%s policy_index u_pol; };\n"
+		"policy u_pol { action auto_ipsec; remote_index u_rm;\n"
+		"	ipsec_mode transport; ipsec_index { u_ips; }; ipsec_level require; };\n"
+		"ipsec u_ips { sa_index u_esp; };\n"
+		"sa u_esp { sa_protocol esp; esp_enc_alg { aes128_cbc; };\n"
+		"	esp_auth_alg { hmac_sha2_256; }; };\n",
+		uc[i].before ? ulpline : "", uc[i].before ? "" : ulpline);
+		r = rcf_read(write_conf("ulp.conf", body), 0);
+		ok = r == 0 && rcf_get_selector("u_sel", &sl) == 0 && sl;
+		if (ok) {
+			for (al = sl->src; al; al = al->next, n++)
+				if (al->port != uc[i].sport) ok = 0;
+			for (al = sl->dst; al; al = al->next, n++)
+				if (al->port != uc[i].dport) ok = 0;
+			if (n != 4) ok = 0;
+		}
+		if (sl)
+			rcf_free_selector(sl);
+		rcf_clean();
+		snprintf(what, sizeof(what), "ULP: %s%s -> %s", uc[i].ulp,
+		    uc[i].before ? " (before src/dst)" : "",
+		    uc[i].ok ? "every node set" : "rejected");
+		CHECK(uc[i].ok ? ok : r != 0, what);
+	}
+	{ char b[300]; snprintf(b, sizeof(b), "%s/ulp.conf", g_dir); unlink(b); }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -640,6 +721,7 @@ main(int argc, char **argv)
 	test_proto();
 	test_numbers();
 	test_duplicates();
+	test_ulp();
 	if (getenv("CFCOPY_READ_N")) {	/* debug: one injected read, then LSan */
 		static void *snap[TRK_SLOTS];
 		unsigned i;
