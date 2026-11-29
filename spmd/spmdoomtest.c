@@ -12,6 +12,11 @@
  *   C. spmd_spd_delete_by_slid: a failed conversion while matching
  *      selectors reports failure and queues no delete (was: the selector
  *      was skipped, "not found", and the call still returned 0).
+ *   E. (FU-PRE1) spmd_spd_delete: a spid whose selector is no longer in
+ *      the configuration reports failure (was: err_fin returned 0).
+ *   F. (FU-PRE2) a failed non-urgent spmd_spd_update leaves rc unqueued
+ *      (rc->ptr == NULL) so the caller frees it; on Linux an urgent
+ *      inbound tunnel update releases its FWD snapshot (LSan-checked).
  *   Controls prove each fail-closed check is reachable: the same calls
  *   succeed (and do their work) with the scratch working.
  *
@@ -329,6 +334,42 @@ main(void)
 	r = spmd_spd_delete_by_slid("inetsel");
 	CK(r == 0 && n_write_tasks == 1,
 	   "C control: delete by slid queues the SPDDELETE");
+
+	/* E: spid 777 is bound to "inetsel", which the config lost */
+	{
+		struct rcf_selector *osel = mk_inet_sel("othersel");
+
+		g_sl = osel;
+		reset();
+		r = spmd_spd_delete_by_slid("inetsel");
+		snprintf(what, sizeof(what), "E: selector gone from config -> "
+		    "delete reports failure, nothing queued (r=%d queued=%d)",
+		    r, n_write_tasks);
+		CK(r == -1 && n_write_tasks == 0, what);
+		g_sl = isel;
+		free_sel(osel);
+	}
+
+	/* F: non-urgent update failure: rc stays with the caller */
+	reset();
+	vm_fail_all = 1;
+	rc = mk_rc();
+	r = spmd_spd_update(isel, rc, 0);
+	CK(r == -1 && rc->ptr == NULL && n_write_tasks == 0,
+	   "F: failed non-urgent update leaves rc unqueued for the caller");
+	spmd_free_rcpfk_msg(rc);
+#ifdef __linux__
+	reset();
+	rc = mk_rc();
+	rc->dir = RCT_DIR_INBOUND;
+	rc->samode = RCT_IPSM_TUNNEL;
+	rc->sa_src = rcs_sadup(rc->sp_src);
+	rc->sa_dst = rcs_sadup(rc->sp_dst);
+	r = spmd_spd_update(isel, rc, 1);
+	CK(r == 0 && n_spdupdate >= 2,
+	   "F: urgent inbound tunnel update sends IN + FWD (snapshot freed)");
+	spmd_free_rcpfk_msg(rc);
+#endif
 
 	g_sl = NULL;
 	test_hosts_skip();

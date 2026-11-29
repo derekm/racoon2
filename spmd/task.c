@@ -78,6 +78,7 @@ task_alloc(size_t len)
 		t->msg = spmd_malloc(len);
 		if (!t->msg) {
 			SPMD_PLOG(SPMD_L_INTERR, "Out of memory");
+			spmd_free(t);
 			return NULL;
 		}
 		t->len = len;

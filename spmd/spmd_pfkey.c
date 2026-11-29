@@ -1009,8 +1009,9 @@ spmd_spd_update(struct rcf_selector *sl, struct rcpfk_msg *rc, int urgent)
 		 */
 		fwd_rc = spmd_alloc_rcpfk_msg();
 		if (!fwd_rc) {
-			SPMD_PLOG(SPMD_L_INTERR, "Out of memory");
-			goto fin;
+			/* skip the FWD extra, keep the primary update (M5) */
+			SPMD_PLOG(SPMD_L_INTERR, "Out of memory (FWD snapshot)");
+			goto retry;
 		}
 		fwd_rc->dir = RCT_DIR_FWD;
 		fwd_rc->pltype = rc->pltype;
@@ -1109,6 +1110,10 @@ retry:
 		ret = rcpfk_handler(rc);
 	} else {
 		t = task_alloc(0);
+		if (!t) {
+			/* rc not queued (rc->ptr stays NULL) */
+			goto bind_fail;
+		}
 		t->fd = pfkey_sock;
 		t->msg = rc;
 		rc->ptr = t;
@@ -1127,14 +1132,19 @@ retry:
 	goto fin;
 bind_fail:
 	ret = -1;
-#ifdef __linux__
-	/* the caller owns (and frees) only the rc it passed in: drop the
-	 * FWD snapshot we made, whichever pass failed */
-	if (fwd_rc)
-		spmd_free_rcpfk_msg(fwd_rc);
-#endif
 
 fin:
+#ifdef __linux__
+	/*
+	 * Ownership (FU-PRE2): the caller owns only the rc it passed in;
+	 * when !urgent and the update was queued, that rc belongs to the
+	 * task (rc->ptr != NULL).  The FWD snapshot is ours: release it
+	 * unless a write task now owns it - always after an urgent send,
+	 * and on any failure before it was queued.
+	 */
+	if (fwd_rc && (urgent || fwd_rc->ptr == NULL))
+		spmd_free_rcpfk_msg(fwd_rc);
+#endif
 	return ret;
 }
 
@@ -1176,11 +1186,13 @@ spmd_spd_delete(uint32_t spid, int urgent)
 	rc = spmd_alloc_rcpfk_msg();
 	if (!rc) {
 		SPMD_PLOG(SPMD_L_INTERR, "Out of memory");
+		ret = -1;	/* FU-PRE1: every err_fin is a failure */
 		goto err_fin;
 	}
 
 	if (get_slid_by_spid(spid, &slid)<0) {
 		SPMD_PLOG(SPMD_L_INTERR, "No such a selector");
+		ret = -1;
 		goto err_fin;
 	}
 
@@ -1225,6 +1237,7 @@ spmd_spd_delete(uint32_t spid, int urgent)
 	rcf_free_selector(sl_head);
 	if (!found) {
 		SPMD_PLOG(SPMD_L_INTERR, "Can't get selector suitable for spid(%u) in your configuration file", spid);
+		ret = -1;
 		goto err_fin;
 	}
 
@@ -1235,6 +1248,7 @@ spmd_spd_delete(uint32_t spid, int urgent)
 		ret = rcpfk_send_spddelete2(rc);
 		if (ret<0) {
 			SPMD_PLOG(SPMD_L_INTERR, "Failed to send spddelete2 message for spid(%u)", spid);
+			ret = -1;
 			goto err_fin;
 		}
 		rc->flags |= PFK_FLAG_WAITREPLY;
@@ -1245,6 +1259,10 @@ spmd_spd_delete(uint32_t spid, int urgent)
 		goto err_fin;
 	} else {
 		t = task_alloc(0);
+		if (!t) {
+			ret = -1;
+			goto err_fin;
+		}
 		t->fd = pfkey_sock;
 		t->msg = rc;
 		rc->ptr = t;
@@ -1438,6 +1456,10 @@ spmd_spd_match_delete(uint32_t spid, rc_type samode,
 			goto err_fin;
 		} else {
 			t = task_alloc(0);
+			if (!t) {
+				ret = -1;
+				goto err_fin;
+			}
 			t->fd = pfkey_sock;
 			t->msg = rc;
 			rc->ptr = t;
@@ -1568,6 +1590,11 @@ spmd_migrate(struct rcf_selector *sl, struct rcpfk_msg *rc, int urgent)
 		ret = rcpfk_handler(rc);
 	} else {
 		t = task_alloc(0);
+		if (!t) {
+			/* rc not queued: the caller still owns it */
+			ret = -1;
+			goto fin;
+		}
 		t->fd = pfkey_sock;
 		t->msg = rc;
 		rc->ptr = t;
@@ -2298,16 +2325,27 @@ spmd_msg_update(struct rcf_selector *sl, struct sockaddr *src,
 	}
 
 	rc = spmd_alloc_rcpfk_msg();
+	if (rc == NULL) {
+		SPMD_PLOG(SPMD_L_INTERR, "Out of memory");
+		return;
+	}
 	sl_to_rc_wo_addr(sl, rc); /* build rc */
 	rc->sp_src = rcs_sadup(src);
 	rc->sp_dst = rcs_sadup(dst);
+	if (rc->sp_src == NULL || rc->sp_dst == NULL) {
+		SPMD_PLOG(SPMD_L_INTERR, "Out of memory");
+		spmd_free_rcpfk_msg(rc);
+		return;
+	}
 	if (dir & DIR_DST)
 		*rcs_getsaport(rc->sp_src) = htons(sl->src->port);
 	if (dir & DIR_SRC)
 		*rcs_getsaport(rc->sp_dst) = htons(sl->dst->port);
 
 	rc->pref_src = rc->pref_dst = rcs_getsaaddrlen(src);
-	spmd_spd_update(sl, rc, 0);
+	/* FU-PRE2: a failed, unqueued update is still ours to free */
+	if (spmd_spd_update(sl, rc, 0) < 0 && rc->ptr == NULL)
+		spmd_free_rcpfk_msg(rc);
 }
 
 /*
