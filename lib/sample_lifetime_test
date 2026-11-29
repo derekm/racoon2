@@ -1,0 +1,88 @@
+#!/bin/sh
+# HERMES_SAMPLE_CHECKER_LIFETIME SP-01/SP-02 regression (2026-11-28 pass).
+# Drives ./sample with private temporary configs; no daemons, no kernel
+# state.  Run by "make check" (the sample-wrapper LOG_COMPILER passes an
+# ignored config path as $1).
+#   SP-01: a nonexistent requested selector must exit 2 cleanly (the old
+#          code dereferenced an uninitialized selector pointer).
+#   SP-02a: address lookup hit, peer-ID lookup miss -> the old code freed
+#          the address result a second time.
+#   SP-02b: selector->remote hit, address lookup miss -> the old code freed
+#          the selector's remote a second time.
+#   Successive hits and all-miss configs must still exit 0.
+sample=./sample
+[ -x "$sample" ] || { echo "no ./sample"; exit 99; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/r2-sp.XXXXXX") || exit 99
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+
+alg='kmp_enc_alg { aes128_cbc; }; kmp_hash_alg { hmac_sha2_256; };
+	kmp_dh_group { modp2048; }; kmp_auth_method { psk; };
+	pre_shared_key "/nonexistent/sp.psk";'
+
+# $1 name, $2 expected rc, $3 config file, $4.. extra args
+run() {
+	name=$1; want=$2; conf=$3; shift 3
+	"$sample" "$conf" "$@" >"$tmp/$name.log" 2>&1
+	rc=$?
+	if [ "$rc" -eq "$want" ] && ! grep -q "ERROR: AddressSanitizer\|double free\|runtime error" "$tmp/$name.log"; then
+		echo "ok:   $name (rc=$rc)"
+	else
+		echo "FAIL: $name rc=$rc want=$want"; sed 's/^/    /' "$tmp/$name.log" | tail -20
+		fail=$((fail + 1))
+	fi
+}
+
+# address hit (ikev1 peers_ipaddr), peer-ID miss (ikev2 peers_id differs)
+cat >"$tmp/a.conf" <<EOF
+remote sp_rm {
+	acceptable_kmp { ikev1; ikev2; };
+	ikev1 { peers_ipaddr { "203.178.141.195"; }; $alg };
+	ikev2 { peers_id fqdn "other.sv.test"; $alg };
+};
+EOF
+# selector -> remote hit, address miss, peer-ID hit
+cat >"$tmp/b.conf" <<EOF
+remote sp_rm {
+	acceptable_kmp { ikev2; };
+	ikev2 { peers_id fqdn "peers.sv.test"; $alg };
+};
+selector sp_sel { direction outbound; src "10.0.0.0/24";
+	dst "10.0.1.0/24"; policy_index sp_pol; };
+policy sp_pol { action auto_ipsec; remote_index sp_rm; ipsec_mode transport;
+	ipsec_index { sp_ips; }; ipsec_level require; };
+ipsec sp_ips { sa_index sp_esp; };
+sa sp_esp { sa_protocol esp; esp_enc_alg { aes128_cbc; };
+	esp_auth_alg { hmac_sha2_256; }; };
+EOF
+# all hits: address and peer ID
+cat >"$tmp/c.conf" <<EOF
+remote sp_rm {
+	acceptable_kmp { ikev1; ikev2; };
+	ikev1 { peers_ipaddr { "203.178.141.195"; }; $alg };
+	ikev2 { peers_id fqdn "peers.sv.test"; $alg };
+};
+EOF
+# all misses
+cat >"$tmp/d.conf" <<EOF
+remote sp_rm { acceptable_kmp { ikev2; }; ikev2 { peers_id fqdn "x.test"; $alg }; };
+EOF
+
+run sp01_missing_selector 2 "$tmp/c.conf" no_such_selector
+run sp02a_addr_hit_id_miss 0 "$tmp/a.conf"
+grep -q "remote \[203.178.141.195\] found" "$tmp/sp02a_addr_hit_id_miss.log" &&
+	grep -q "no remote \[peers.sv.test\]" "$tmp/sp02a_addr_hit_id_miss.log" ||
+	{ echo "FAIL: sp02a expected address hit + ID miss"; fail=$((fail + 1)); }
+run sp02b_selrm_hit_addr_miss 0 "$tmp/b.conf" sp_sel
+grep -q "remote \[sp_rm\] found" "$tmp/sp02b_selrm_hit_addr_miss.log" ||
+	{ echo "FAIL: sp02b selector remote not found"; fail=$((fail + 1)); }
+run sp02_all_hits 0 "$tmp/c.conf"
+[ "$(grep -c "remote \[.*\] found" "$tmp/sp02_all_hits.log")" -ge 2 ] &&
+	! grep -q "no remote" "$tmp/sp02_all_hits.log" ||
+	{ echo "FAIL: all_hits expected two hits"; fail=$((fail + 1)); }
+run sp02_all_misses 0 "$tmp/d.conf"
+[ "$(grep -c "no remote" "$tmp/sp02_all_misses.log")" -eq 2 ] ||
+	{ echo "FAIL: all_misses expected two misses"; fail=$((fail + 1)); }
+
+[ "$fail" -eq 0 ] && echo "PASS" || echo "FAILURES: $fail"
+[ "$fail" -eq 0 ]

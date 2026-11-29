@@ -63,8 +63,8 @@ int
 main(int argc, char **argv)
 {
 	char *file;
-	struct rcf_selector *sl;
-	struct rcf_remote *rm = 0;
+	struct rcf_selector *sl = NULL;
+	struct rcf_remote *rm = NULL;
 	char *sl_index = 0;
 	int ret;
 
@@ -75,14 +75,17 @@ main(int argc, char **argv)
 		file = *(argv + 1);
 		break;
 	default:
-		printf("Usage: %s file\n", *argv);
+		printf("Usage: %s file [selector_index]\n", *argv);
 		exit(-1);
 	}
 
 	printf("sample program: %s\n", rc_startmsg());
 
-	if (rbuf_init(8, 80, 4, 160, 4))
+	if (rbuf_init(8, 80, 4, 160, 4)) {
+		/* SP-03: nothing else is initialized yet; plog/rcf need rbuf */
 		printf("rbuf init failed\n");
+		exit(-1);
+	}
 
 	plog_setmode(RCT_LOGMODE_DEBUG, NULL, *argv, 1, 1);
 
@@ -95,14 +98,23 @@ main(int argc, char **argv)
 	if (sl_index) {
 		plog(PLOG_INFO, PLOGLOC, NULL,
 		    "try to get a selector [%s]\n", sl_index);
-		if (rcf_get_selector(sl_index, &sl)) {
+		if (rcf_get_selector(sl_index, &sl) || sl == NULL) {
+			/*
+			 * SP-01: the getter leaves *dst unset (or NULL) on
+			 * failure; never fall through to the selector-dependent
+			 * code.  A user-requested selector that is absent is an
+			 * error: exit 2 after releasing what was set up.
+			 */
 			plog(PLOG_INFO, PLOGLOC, NULL,
 			    "no selector [%s] found\n", sl_index);
-		} else {
-			plog(PLOG_INFO, PLOGLOC, NULL,
-			    "selector [%s] found\n", sl_index);
+			rcf_clean();
+			rbuf_clean();
+			plog_clean();
+			exit(2);
 		}
-		if (sl->pl->rm_index) {
+		plog(PLOG_INFO, PLOGLOC, NULL,
+		    "selector [%s] found\n", sl_index);
+		if (sl->pl && sl->pl->rm_index) {
 			plog(PLOG_INFO, PLOGLOC, NULL,
 			    "try to get a remote [%s]\n",
 			    rc_vmem2str(sl->pl->rm_index));
@@ -114,10 +126,13 @@ main(int argc, char **argv)
 				plog(PLOG_INFO, PLOGLOC, NULL,
 				    "remote [%s] found\n",
 				    rc_vmem2str(sl->pl->rm_index));
+				rcf_free_remote(rm);
 			}
-			rcf_free_remote(rm);
+			/* SP-02: lookups leave *dst untouched on a miss */
+			rm = NULL;
 		}
 		rcf_free_selector(sl);
+		sl = NULL;
 	}
 
     {
@@ -130,13 +145,16 @@ main(int argc, char **argv)
 		exit(-1);
 	}
 
+	rm = NULL;
 	if (rcf_get_remotebyaddr(al->a.ipaddr, RCT_KMP_IKEV1, &rm))
 		plog(PLOG_INFO, PLOGLOC, NULL, "no remote [%s] found\n", a);
-	else
+	else {
 		plog(PLOG_INFO, PLOGLOC, NULL, "remote [%s] found\n", a);
+		rcf_free_remote(rm);
+	}
+	rm = NULL;	/* SP-02: never carry a released result forward */
 
 	rcs_free_addrlist(al);
-	rcf_free_remote(rm);
     }
 
     {
@@ -147,15 +165,15 @@ main(int argc, char **argv)
 	id_val.l = strlen(v);
 	id_val.v = v;
 
+	rm = NULL;
 	if (rcf_get_remotebypeersid(id_type, &id_val, RCT_KMP_IKEV2,
 				     sample_compare_id, &rm))
 		plog(PLOG_INFO, PLOGLOC, NULL, "no remote [%s] found\n", v);
-	else
+	else {
 		plog(PLOG_INFO, PLOGLOC, NULL, "remote [%s] found\n", v);
-	if (rm) {
 		rcf_free_remote(rm);
-		rm = 0;
 	}
+	rm = NULL;
     }
 
 	rcf_clean();

@@ -42,6 +42,10 @@ libracoon_la_LIBADD = $(LTLIBOBJS) -lpcap
 # 'libracoon.so.0 => not found'). Do the bump only as a coordinated prod
 # deploy per doc/OPERATIONS.md.
 TESTS = sample kmtest loginkat icketest
+# SP-01/SP-02 (HERMES_SAMPLE_CHECKER_LIFETIME): ./sample with private temp
+# configs: missing selector exits 2; no double free on hit/miss sequences.
+TESTS += sample_lifetime_test
+EXTRA_DIST += sample_lifetime_test
 check_PROGRAMS = sample kmtest loginkat icketest
 sample_SOURCES = sample.c
 sample_LDADD = libracoon.la
