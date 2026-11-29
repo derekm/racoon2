@@ -5299,7 +5299,7 @@ ikev2_createchild_responder_send(struct ikev2_sa *ike_sa,
 	rc_vchar_t *sa = 0;
 	rc_vchar_t *ke = 0;
 	struct ikev2_payloads payl;
-	rc_vchar_t *pkt;
+	rc_vchar_t *pkt = NULL;
 
 	/*
 	 * send HDR, SK {[N(IPCOMP_SUPPORTED)],
@@ -5580,8 +5580,12 @@ ikev2_createchild_responder_send(struct ikev2_sa *ike_sa,
 
 	if (ikev2_transmit_response(ike_sa, pkt, child_sa->parent->local, child_sa->parent->remote) != 0)
 		goto fail;
+	pkt = NULL;	/* owned by response_info now */
 
       done:
+	/* FU-PRE3: on a failed transmit the caller still owns pkt */
+	if (pkt)
+		rc_vfree(pkt);
 	if (ke)
 		rc_vfree(ke);
 	if (sa)
