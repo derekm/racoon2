@@ -42,22 +42,24 @@ __RCSID("$NetBSD: strlcat.c,v 1.5 1999/09/20 04:39:47 lukem Exp $");
 /*
  * Appends src to string dst of size siz (unlike strncat, siz is the
  * full size of dst, not space left).  At most siz-1 characters
- * will be copied.  Always NUL terminates (unless siz == 0).
- * Returns strlen(src); if retval >= siz, truncation occurred.
+ * will be copied.  NUL terminates whenever dst holds a NUL within its
+ * first siz bytes; if it does not (or siz == 0), dst is left untouched
+ * and no byte at or beyond dst[siz] is read.
+ * Returns min(siz, strlen(dst)) + strlen(src), the length of the string
+ * it tried to create; if retval >= siz, truncation occurred.
+ * (HERMES_STRLCAT_FALLBACK CAT-01..03)
  */
 size_t
-strlcat(dst, src, siz)
-	char *dst;
-	const char *src;
-	size_t siz;
+strlcat(char *dst, const char *src, size_t siz)
 {
-	register char *d = dst;
-	register const char *s = src;
-	register size_t n = siz;
+	char *d = dst;
+	const char *s = src;
+	size_t n = siz;
 	size_t dlen;
 
 	/* Find the end of dst and adjust bytes left but don't go past end */
-	while (*d != '\0' && n-- != 0)
+	/* CAT-01: test the remaining capacity before reading *d */
+	while (n-- != 0 && *d != '\0')
 		d++;
 	dlen = d - dst;
 	n = siz - dlen;

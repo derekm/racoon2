@@ -230,6 +230,14 @@ rc_net_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 rc_net_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location
 
+# strl_fallback_test (HERMES_STRLCAT_FALLBACK CAT-01..03, STRLCPY_FALLBACK
+# SC-01/03) #includes lib/strlcat.c and lib/strlcpy.c under test-only names
+# so the compatibility fallbacks are exercised even where libc provides
+# strlcat/strlcpy; exact-capacity buffers end at a PROT_NONE guard page.
+TESTS += strl_fallback_test
+check_PROGRAMS += strl_fallback_test
+strl_fallback_test_SOURCES = strl_fallback_test.c
+
 # rc_pcap_test checks the synthetic capture records lib/rc_pcap.c writes
 # (PC-01 v6 version nibble, PC-02 length guard/consistency, PC-03 stream
 # global, PC-05 snaplen) by parsing the file it produces.
