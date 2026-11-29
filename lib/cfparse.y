@@ -89,6 +89,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 #ifdef YYDEBUG
 #include <stdio.h>
 #endif
@@ -1646,6 +1648,7 @@ number
 			char *bp;
 
 			/* hex string ? */
+			errno = 0;
 			if ($1[0] == '0' && $1[1] == 'x')
 				n = strtoll($1, &bp, 16);
 			else
@@ -1654,6 +1657,13 @@ number
 			/* was it a number string ? */
 			if (*bp != '\0') {
 				yyerror("illegal a number string[%s]", $1);
+				return -1;
+			}
+			/* HERMES_CONFIG_INTEGER_CONVERSION INT-03: strtoll
+			 * saturates silently; an out-of-range literal is an
+			 * error, not LLONG_MAX/LLONG_MIN */
+			if (errno == ERANGE) {
+				yyerror("number out of range[%s]", $1);
 				return -1;
 			}
 
@@ -1921,6 +1931,14 @@ algorithm_type
 byte_spec
 	:	number unit_byte
 		{
+			/* INT-03: refuse a product that overflows long long
+			 * (signed overflow is undefined and used to wrap to an
+			 * in-range value) */
+			if ($2 > 1 && ($1->d.num > LLONG_MAX / $2 ||
+			    $1->d.num < LLONG_MIN / $2)) {
+				yyerror("number with unit overflows");
+				return -1;
+			}
 			$1->d.num *= $2;
 			$$ = $1;
 		}
@@ -1944,6 +1962,14 @@ unit_byte
 time_spec
 	:	number unit_time
 		{
+			/* INT-03: refuse a product that overflows long long
+			 * (signed overflow is undefined and used to wrap to an
+			 * in-range value) */
+			if ($2 > 1 && ($1->d.num > LLONG_MAX / $2 ||
+			    $1->d.num < LLONG_MIN / $2)) {
+				yyerror("number with unit overflows");
+				return -1;
+			}
 			$1->d.num *= $2;
 			$$ = $1;
 		}

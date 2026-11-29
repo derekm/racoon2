@@ -518,6 +518,103 @@ static void test_proto(void)
 	}
 }
 
+/* INT-01/INT-03 (HERMES_CONFIG_INTEGER_CONVERSION): numeric text through
+ * the grammar into an int directive */
+static void test_numbers(void)
+{
+	static const struct { const char *dir, *in; int ok; long long val; } nc[] = {
+		{ "kmp_sa_lifetime_byte", "0", 1, 0 },
+		{ "kmp_sa_lifetime_byte", "2147483647", 1, 2147483647LL },
+		{ "kmp_sa_lifetime_byte", "0x7fffffff", 1, 2147483647LL },
+		{ "kmp_sa_lifetime_byte", "2147483648", 0, 0 },
+		{ "kmp_sa_lifetime_byte", "1 GB", 1, 1073741824LL },
+		{ "kmp_sa_lifetime_byte", "2 GB", 0, 0 },
+		{ "kmp_sa_lifetime_byte", "17179869185 GB", 0, 0 },	/* wrapped to 1 GB */
+		{ "kmp_sa_lifetime_byte", "9223372036854775807 KB", 0, 0 },
+		{ "kmp_sa_lifetime_byte", "99999999999999999999", 0, 0 },	/* ERANGE */
+		{ "kmp_sa_lifetime_byte", "-99999999999999999999", 0, 0 },
+		{ "kmp_sa_lifetime_byte", "12abc", 0, 0 },
+		{ "kmp_sa_lifetime_byte", "0x", 0, 0 },
+		{ "kmp_sa_lifetime_time", "24 hour", 1, 86400 },
+		{ "kmp_sa_lifetime_time", "596524 hour", 0, 0 },
+		{ "kmp_sa_lifetime_time", "10675199116730 day", 0, 0 },	/* wraps */
+		{ "kmp_sa_lifetime_time", "35791394 min", 1, 2147483640LL },
+	};
+	char body[512], what[128];
+	unsigned i;
+
+	for (i = 0; i < sizeof(nc) / sizeof(nc[0]); i++) {
+		struct rcf_remote *rm = NULL;
+		rc_vchar_t *idx = rc_vnew("n_rm", 4);
+		int r, ok;
+		long long got = -1;
+
+		snprintf(body, sizeof(body),
+		    "remote n_rm { acceptable_kmp { ikev2; };\n"
+		    "	ikev2 { passive on; %s %s; }; };\n", nc[i].dir, nc[i].in);
+		r = rcf_read(write_conf("num.conf", body), 0);
+		if (r == 0 && rcf_get_remotebyindex(idx, &rm) == 0 && rm && rm->ikev2)
+			got = strcmp(nc[i].dir, "kmp_sa_lifetime_time") == 0 ?
+			    rm->ikev2->kmp_sa_lifetime_time :
+			    rm->ikev2->kmp_sa_lifetime_byte;
+		ok = nc[i].ok ? (r == 0 && got == nc[i].val) : r != 0;
+		if (rm)
+			rcf_free_remote(rm);
+		rc_vfree(idx);
+		rcf_clean();
+		snprintf(what, sizeof(what), "INT: %s %s -> %s", nc[i].dir, nc[i].in,
+		    nc[i].ok ? "exact value" : "rejected");
+		CHECK(ok, what);
+	}
+	{ char b[300]; snprintf(b, sizeof(b), "%s/num.conf", g_dir); unlink(b); }
+}
+
+/* LOOK-02: duplicate names: first definition wins, later ones warned */
+static void test_duplicates(void)
+{
+	static const char body[] =
+	"remote d_rm { acceptable_kmp { ikev2; }; ikev2 { passive on; }; };\n"
+	"selector d_sel { direction outbound; src \"10.0.0.0/24\";\n"
+	"	dst \"10.0.1.0/24\"; policy_index d_pol; };\n"
+	"policy d_pol { action auto_ipsec; remote_index d_rm;\n"
+	"	ipsec_mode transport; ipsec_index { d_ips; }; ipsec_level require; };\n"
+	"policy d_pol { action auto_ipsec; remote_index d_rm;\n"
+	"	ipsec_mode tunnel; ipsec_index { d_ips; }; ipsec_level require; };\n"
+	"ipsec d_ips { sa_index d_esp; };\n"
+	"sa d_esp { sa_protocol esp; esp_enc_alg { aes128_cbc; };\n"
+	"	esp_auth_alg { hmac_sha2_256; }; };\n"
+	"sa d_esp { sa_protocol ah; ah_auth_alg { hmac_sha2_256; }; };\n";
+	char logp[300], line[512];
+	struct rcf_selector *sl = NULL;
+	FILE *fp;
+	int r, npol = 0, nsa = 0, ok;
+
+	snprintf(logp, sizeof(logp), "%s/dup.log", g_dir);
+	unlink(logp);
+	plog_setmode(RCT_LOGMODE_NORMAL, logp, "cfcopy_test", 1, 0);
+	r = rcf_read(write_conf("dupname.conf", body), 0);
+	plog_setmode(RCT_LOGMODE_NORMAL, "/dev/null", "cfcopy_test", 1, 0);
+	ok = r == 0 && rcf_get_selector("d_sel", &sl) == 0 && sl && sl->pl &&
+	    sl->pl->ipsec_mode == RCT_IPSM_TRANSPORT &&
+	    sl->pl->ips && sl->pl->ips->sa_esp != NULL;
+	CHECK(ok, "LOOK-02: duplicate policy/sa names: the first definition is used");
+	if (sl)
+		rcf_free_selector(sl);
+	rcf_clean();
+	if ((fp = fopen(logp, "r")) != NULL) {
+		while (fgets(line, sizeof(line), fp)) {
+			if (strstr(line, "policy d_pol at 6 ") && strstr(line, "already defined at 4"))
+				npol++;
+			if (strstr(line, "sa d_esp at 11 ") && strstr(line, "already defined at 9"))
+				nsa++;
+		}
+		fclose(fp);
+	}
+	CHECK(npol == 1 && nsa == 1, "LOOK-02: each ignored duplicate warned once with both locations");
+	unlink(logp);
+	{ char b[300]; snprintf(b, sizeof(b), "%s/dupname.conf", g_dir); unlink(b); }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -541,6 +638,8 @@ main(int argc, char **argv)
 	test_reject_dup_sa();
 	test_bad_second_element();
 	test_proto();
+	test_numbers();
+	test_duplicates();
 	if (getenv("CFCOPY_READ_N")) {	/* debug: one injected read, then LSan */
 		static void *snap[TRK_SLOTS];
 		unsigned i;

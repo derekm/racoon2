@@ -577,6 +577,47 @@ rcf_fix_u32(struct cf_list *n, uint32_t *num)
  * (When this function is re-invoked without rcf_clean(), the configuration
  * is reloaded.)
  */
+/*
+ * HERMES_DEFINITION_LOOKUP_SEMANTICS LOOK-02: definitions are looked up by
+ * name with first-match semantics (rcf_get_cf_policy/ipsec/sa and the
+ * remote/selector scans).  The grammar accepts a repeated name, so warn
+ * for every later literal duplicate (it is never used); names that only
+ * collide after ${} expansion are not detected here.  Behaviour is
+ * unchanged: the first definition still wins.
+ */
+static void
+rcf_warn_duplicates(void)
+{
+	static const char *what[] = { "remote", "selector", "policy",
+	    "ipsec", "sa" };
+	struct cf_list *heads[5];
+	struct cf_list *n, *m;
+	int i;
+
+	heads[0] = cf_lists->cf_remote_head;
+	heads[1] = cf_lists->cf_selector_head;
+	heads[2] = cf_lists->cf_policy_head;
+	heads[3] = cf_lists->cf_ipsec_head;
+	heads[4] = cf_lists->cf_sa_head;
+	for (i = 0; i < 5; i++) {
+		for (n = heads[i]; n; n = n->nexts) {
+			if (n->type != CFT_STRING || n->d.str == NULL)
+				continue;
+			for (m = heads[i]; m != n; m = m->nexts) {
+				if (m->type == CFT_STRING && m->d.str &&
+				    strcmp(m->d.str, n->d.str) == 0) {
+					plog(PLOG_INTWARN, PLOGLOC, NULL,
+					    "%s %s at %d in %s is ignored: "
+					    "already defined at %d in %s\n",
+					    what[i], n->d.str, n->lineno,
+					    n->file, m->lineno, m->file);
+					break;
+				}
+			}
+		}
+	}
+}
+
 int
 rcf_read(const char *file, int flag)
 {
@@ -602,6 +643,7 @@ rcf_read(const char *file, int flag)
 		rcf_clean_cf();
 		return -1;
 	}
+	rcf_warn_duplicates();
 
 	/*
 	 * "setval" must be inserted before other directive parsing.
