@@ -116,6 +116,73 @@ static void test_write_all(void)
 	close(sv[1]);
 }
 
+/* CE-02: exact POLICY ADD/DELETE bytes; invalid mode/endpoints refused */
+static struct rc_addrlist *al_of(const char *ip, int plen)
+{
+	struct rc_addrlist *al = NULL;
+
+	if (rcs_getaddrlist(ip, NULL, RCT_ADDR_INET, &al) != 0 || al == NULL)
+		exit(99);
+	al->prefixlen = plen;
+	return al;
+}
+
+static void test_policy_encoding(void)
+{
+	struct rc_addrlist *s = al_of("10.0.0.0", 24), *d = al_of("10.0.1.0", 24);
+	struct rc_addrlist *ta = al_of("192.0.2.1", 32), *tb = al_of("192.0.2.2", 32);
+	rc_vchar_t *slid = rc_vnew("sel1", 4);
+	char buf[512];
+	ssize_t n;
+	int sv[2];
+
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv))
+		exit(99);
+	fcntl(sv[1], F_SETFL, O_NONBLOCK);
+	job_initqueue(&spmifh);	/* as spmif_init does */
+
+	CHECK(spmif_post_policy_add(sv[0], NULL, NULL, slid, 30, RCT_IPSM_TRANSPORT,
+	    s, d, NULL, NULL) == 0, "CE-02: transport ADD accepted");
+	n = read(sv[1], buf, sizeof(buf) - 1); buf[n > 0 ? n : 0] = 0;
+	CHECK(strcmp(buf, "POLICY ADD sel1 30 transport 10.0.0.0/24 10.0.1.0/24\r\n") == 0,
+	    "CE-02: exact transport ADD command");
+	spmif_clean(-1);
+
+	CHECK(spmif_post_policy_add(sv[0], NULL, NULL, slid, 30, RCT_IPSM_TUNNEL,
+	    s, d, ta->a.ipaddr, tb->a.ipaddr) == 0, "CE-02: tunnel ADD accepted");
+	n = read(sv[1], buf, sizeof(buf) - 1); buf[n > 0 ? n : 0] = 0;
+	CHECK(strcmp(buf, "POLICY ADD sel1 30 tunnel 10.0.0.0/24 10.0.1.0/24 192.0.2.1 192.0.2.2\r\n") == 0,
+	    "CE-02: exact tunnel ADD command");
+	spmif_clean(-1);
+
+	CHECK(spmif_post_policy_delete(sv[0], NULL, NULL, slid, RCT_IPSM_TUNNEL,
+	    s, d, ta->a.ipaddr, tb->a.ipaddr) == 0, "CE-02: tunnel DELETE accepted");
+	n = read(sv[1], buf, sizeof(buf) - 1); buf[n > 0 ? n : 0] = 0;
+	CHECK(strcmp(buf, "POLICY DELETE sel1 tunnel 10.0.0.0/24 10.0.1.0/24 192.0.2.1 192.0.2.2\r\n") == 0,
+	    "CE-02: exact tunnel DELETE command");
+	spmif_clean(-1);
+
+	CHECK(spmif_post_policy_add(sv[0], NULL, NULL, slid, 30, (rc_type)0,
+	    s, d, NULL, NULL) == -1, "CE-02: mode 0 ADD refused");
+	CHECK(spmif_post_policy_add(sv[0], NULL, NULL, slid, 30, (rc_type)9999,
+	    s, d, ta->a.ipaddr, tb->a.ipaddr) == -1, "CE-02: unknown mode ADD refused");
+	CHECK(spmif_post_policy_delete(sv[0], NULL, NULL, slid, (rc_type)9999,
+	    s, d, NULL, NULL) == -1, "CE-02: unknown mode DELETE refused");
+	CHECK(spmif_post_policy_add(sv[0], NULL, NULL, slid, 30, RCT_IPSM_TUNNEL,
+	    s, d, NULL, tb->a.ipaddr) == -1, "CE-02: tunnel without SA src refused");
+	CHECK(spmif_post_policy_delete(sv[0], NULL, NULL, slid, RCT_IPSM_TRANSPORT,
+	    NULL, d, NULL, NULL) == -1, "CE-02: missing selector address refused");
+	n = read(sv[1], buf, sizeof(buf));
+	CHECK(n < 0 && errno == EAGAIN, "CE-02: refused requests write nothing");
+	CHECK(spmifh.job_head == NULL, "CE-02: refused requests queue nothing");
+
+	close(sv[0]); close(sv[1]);
+	rc_vfree(slid);
+	rcs_free_addrlist(s); rcs_free_addrlist(d);
+	rcs_free_addrlist(ta); rcs_free_addrlist(tb);
+}
+
+
 int
 main(void)
 {
@@ -125,6 +192,7 @@ main(void)
 	test_continues();
 	test_coalesced();
 	test_write_all();
+	test_policy_encoding();
 	lr_free(NULL);
 	spmifh.lr = NULL;
 	spmif_clean(-1);

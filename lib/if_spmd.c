@@ -496,6 +496,19 @@ spmif_post_policy_add(int fd, int (*callback)(void *, int), void *tag,
 	char *bufend, *p;
 	struct spmif_job *job;
 
+	/*
+	 * CE-02: only the two modes spmd speaks; never coerce an unknown
+	 * mode to transport, and a tunnel needs both SA endpoints.
+	 */
+	if ((samode != RCT_IPSM_TRANSPORT && samode != RCT_IPSM_TUNNEL) ||
+	    sp_src == NULL || sp_dst == NULL ||
+	    sp_src->a.ipaddr == NULL || sp_dst->a.ipaddr == NULL ||
+	    (samode == RCT_IPSM_TUNNEL && (sa_src == NULL || sa_dst == NULL))) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "invalid policy request (mode %d) for spmd\n", (int)samode);
+		return -1;
+	}
+
 	if ((job = job_new(JOB_POLICY_ADD)) == NULL)
 		return -1;
 	job->callback.policy_add = callback;
@@ -537,6 +550,19 @@ spmif_post_policy_delete(int fd, int (*callback)(void *, int),
 {
 	char *bufend, *p;
 	struct spmif_job *job;
+
+	/*
+	 * CE-02: only the two modes spmd speaks; never coerce an unknown
+	 * mode to transport, and a tunnel needs both SA endpoints.
+	 */
+	if ((samode != RCT_IPSM_TRANSPORT && samode != RCT_IPSM_TUNNEL) ||
+	    sp_src == NULL || sp_dst == NULL ||
+	    sp_src->a.ipaddr == NULL || sp_dst->a.ipaddr == NULL ||
+	    (samode == RCT_IPSM_TUNNEL && (sa_src == NULL || sa_dst == NULL))) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "invalid policy request (mode %d) for spmd\n", (int)samode);
+		return -1;
+	}
 
 	if ((job = job_new(JOB_POLICY_DELETE)) == NULL)
 		return -1;
