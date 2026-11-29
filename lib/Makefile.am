@@ -248,6 +248,18 @@ rc_pcap_test_SOURCES = rc_pcap_test.c
 rc_pcap_test_LDADD = $(rc_net_test_LDADD)
 rc_pcap_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location
 
+# rc_type_gcm_test (HERMES_PFKEY_ALGORITHM_MAPPINGS KM-01) #includes
+# rc_type.c with every PF_KEY AES-GCM id undefined: each GCM variant maps
+# to 0 (unsupported) like GMAC/CCM instead of errx(); invalid types still
+# exit (checked in a forked child).
+TESTS += rc_type_gcm_test
+check_PROGRAMS += rc_type_gcm_test
+rc_type_gcm_test_SOURCES = rc_type_gcm_test.c
+rc_type_gcm_test_LDADD = vmbuf.lo rc_net.lo rc_str.lo if_spmd.lo \
+	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
+	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
+	$(LTLIBOBJS) -lpcap -lpthread
+
 # rc_str_test pins the SX-04 rc_strex() budgets (Q6): the output budget
 # bounds the expanded string, not the sum over nested passes; growth and
 # self cycles still fail.  $[ENV] getter only; plog wrapped to a no-op.

@@ -226,6 +226,9 @@ rct2pfk_enctype(int type)
 #elif defined(SADB_X_EALG_AESGCM16)
 	case RCT_ALG_AES_GCM:
 		return SADB_X_EALG_AESGCM16;
+#else
+	case RCT_ALG_AES_GCM:	/* KM-01: unavailable, not invalid */
+		return 0;
 #endif
 #ifdef SADB_X_EALG_AES_GCM_ICV8
 	case RCT_ALG_AES_GCM8:
@@ -233,6 +236,9 @@ rct2pfk_enctype(int type)
 #elif defined(SADB_X_EALG_AESGCM8)
 	case RCT_ALG_AES_GCM8:
 		return SADB_X_EALG_AESGCM8;
+#else
+	case RCT_ALG_AES_GCM8:	/* KM-01: unavailable, not invalid */
+		return 0;
 #endif
 #ifdef SADB_X_EALG_AES_GCM_ICV12
 	case RCT_ALG_AES_GCM12:
@@ -240,6 +246,9 @@ rct2pfk_enctype(int type)
 #elif defined(SADB_X_EALG_AESGCM12)
 	case RCT_ALG_AES_GCM12:
 		return SADB_X_EALG_AESGCM12;
+#else
+	case RCT_ALG_AES_GCM12:	/* KM-01: unavailable, not invalid */
+		return 0;
 #endif
 	/* ESP AES-GMAC (RFC 4543, transform 21) PF_KEY leg.  Linux goes through
 	 * if_xfrm.c's aead_map -> rfc4543(gcm(aes)); this is the NetBSD/FreeBSD
