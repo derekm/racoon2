@@ -1548,7 +1548,8 @@ rcs_matchaddr(const struct rc_addrlist *addr, const struct sockaddr *si)
 
 			/* If selector's masked address matches the
 		 	 * peer's masked address, match the peer's address */
-			if (address->prefixlen > 0 && address->prefixlen < 32) {
+			/* AM-01: 1..32 inclusive; /32 is an exact host */
+			if (address->prefixlen > 0 && address->prefixlen <= 32) {
 				uint32_t mask = 0;
 				if (rcs_in_prefixlen2mask(&mask,
 				    address->prefixlen) != 0)
@@ -1582,7 +1583,8 @@ rcs_matchaddr(const struct rc_addrlist *addr, const struct sockaddr *si)
 			    return 1;
 			}
 
-			if (address->prefixlen > 0 && address->prefixlen < 128) {
+			/* AM-01: 1..128 inclusive; /128 is an exact host */
+			if (address->prefixlen > 0 && address->prefixlen <= 128) {
 				struct in6_addr mask6 = _IN6MASK0;
 				if (rcs_in6_prefixlen2mask(&mask6,
 				    address->prefixlen) != 0)

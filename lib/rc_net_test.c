@@ -8,7 +8,10 @@
  *   AS-02 rcs_getport rejects out-of-range/truncating/malformed ports;
  *   AS-01 rcs_prefixlen_ok / rcs_getaddrlist bound a prefix by family;
  *   N1    rcs_ifreq_name_eq never over-reads an unterminated ifr_name;
- *   N7    rcs_if_inet6_tentative parses /proc/net/if_inet6 fixtures.
+ *   N7    rcs_if_inet6_tentative parses /proc/net/if_inet6 fixtures;
+ *   AM-01..04 (HERMES_ADDRESS_MATCHING) rcs_matchaddr: /32 and /128 host
+ *         prefixes, zero/prefix-0 same-family wildcard, address-only scope
+ *         semantics, invalid prefixes fail closed per node.
  *
  * The invalid-mask path logs via plog() before zeroing; plog needs a live
  * logging context, so plog is wrapped (--wrap=plog) to a no-op here, which
@@ -111,6 +114,58 @@ mkmacro(void)
 	ne->prefixlen = 32;
 	ne->a.vstr = rc_vnew("MYIP", 4);
 	return ne;
+}
+
+/*
+ * One RCT_ADDR_INET node for an IPv4/IPv6 literal with an explicit prefix
+ * and (IPv6) scope id, for the rcs_matchaddr pins (ADDRESS_MATCHING).
+ */
+static struct rc_addrlist *
+mknode(const char *ip, int prefixlen, uint32_t scope)
+{
+	struct sockaddr_storage ss;
+	struct rc_addrlist *ne;
+
+	memset(&ss, 0, sizeof(ss));
+	if (strchr(ip, ':')) {
+		struct sockaddr_in6 *s6 = (void *)&ss;
+		s6->sin6_family = AF_INET6;
+#ifdef HAVE_SA_LEN
+		s6->sin6_len = sizeof(*s6);
+#endif
+		s6->sin6_scope_id = scope;
+		if (inet_pton(AF_INET6, ip, &s6->sin6_addr) != 1)
+			exit(2);
+	} else {
+		struct sockaddr_in *s4 = (void *)&ss;
+		s4->sin_family = AF_INET;
+#ifdef HAVE_SA_LEN
+		s4->sin_len = sizeof(*s4);
+#endif
+		if (inet_pton(AF_INET, ip, &s4->sin_addr) != 1)
+			exit(2);
+	}
+	if ((ne = rc_calloc(1, sizeof(*ne))) == NULL)
+		exit(2);
+	ne->type = RCT_ADDR_INET;
+	ne->prefixlen = prefixlen;
+	if ((ne->a.ipaddr = rcs_sadup((struct sockaddr *)&ss)) == NULL)
+		exit(2);
+	return ne;
+}
+
+/* rcs_matchaddr(selector list, peer) for one-node selector + peer literal */
+static int
+match1(const char *sel, int plen, uint32_t sscope, const char *peer,
+    uint32_t pscope)
+{
+	struct rc_addrlist *l = mknode(sel, plen, sscope);
+	struct rc_addrlist *p = mknode(peer, 0, pscope);
+	int r = rcs_matchaddr(l, p->a.ipaddr);
+
+	rcs_free_addrlist(l);
+	rcs_free_addrlist(p);
+	return r;
 }
 
 int
@@ -344,6 +399,65 @@ main(void)
 		e = rcs_getaddrlist("2001:db8::/129", NULL, RCT_ADDR_INET, &al);
 		chk("getaddrlist 2001:db8::/129 rejected", e != 0 && al == NULL, 1);
 		rcs_free_addrlist(al); al = NULL;
+	}
+
+	/* ---- HERMES_ADDRESS_MATCHING AM-01..04: rcs_matchaddr ---- */
+	{
+		struct rc_addrlist *l, *p;
+
+		/* AM-01: full-width host prefixes match only that host */
+		chk("AM-01 v4 /32 same host", match1("192.0.2.7", 32, 0, "192.0.2.7", 0), 1);
+		chk("AM-01 v4 /32 other host", match1("192.0.2.7", 32, 0, "192.0.2.8", 0), 0);
+		chk("AM-01 v6 /128 same host", match1("2001:db8::7", 128, 0, "2001:db8::7", 0), 1);
+		chk("AM-01 v6 /128 other host", match1("2001:db8::7", 128, 0, "2001:db8::8", 0), 0);
+		chk("AM-01 v4 /32 vs v6 peer", match1("192.0.2.7", 32, 0, "::ffff:192.0.2.7", 0), 0);
+		chk("AM-01 v6 /128 vs v4 peer", match1("::ffff:192.0.2.7", 128, 0, "192.0.2.7", 0), 0);
+		/* intermediate prefixes unchanged */
+		chk("AM-01 v4 /24 in", match1("192.0.2.0", 24, 0, "192.0.2.200", 0), 1);
+		chk("AM-01 v4 /24 out", match1("192.0.2.0", 24, 0, "192.0.3.1", 0), 0);
+		chk("AM-01 v4 /31 edge", match1("192.0.2.6", 31, 0, "192.0.2.7", 0), 1);
+		chk("AM-01 v6 /127 edge", match1("2001:db8::6", 127, 0, "2001:db8::7", 0), 1);
+		chk("AM-01 v6 /64 out", match1("2001:db8::", 64, 0, "2001:db9::1", 0), 0);
+		/* multi-node: only the last node (a full-width host) matches */
+		l = mknode("198.51.100.0", 24, 0);
+		l->next = mknode("2001:db8::7", 128, 0);
+		l->next->next = mknode("192.0.2.9", 32, 0);
+		l->next->next->next = mknode("192.0.2.7", 32, 0);
+		p = mknode("192.0.2.7", 0, 0);
+		chk("AM-01 list: trailing /32 host found", rcs_matchaddr(l, p->a.ipaddr), 1);
+		rcs_free_addrlist(p);
+		p = mknode("192.0.2.10", 0, 0);
+		chk("AM-01 list: no host matches", rcs_matchaddr(l, p->a.ipaddr), 0);
+		rcs_free_addrlist(p);
+		rcs_free_addrlist(l);
+
+		/* AM-02: documented any-address wildcard (zero address, or
+		 * prefix 0) of the same family only; never cross-family */
+		chk("AM-02 0.0.0.0/32 any v4", match1("0.0.0.0", 32, 0, "203.0.113.1", 0), 1);
+		chk("AM-02 0.0.0.0/0 any v4", match1("0.0.0.0", 0, 0, "203.0.113.1", 0), 1);
+		chk("AM-02 0.0.0.0/32 not v6", match1("0.0.0.0", 32, 0, "2001:db8::1", 0), 0);
+		chk("AM-02 ::/128 any v6", match1("::", 128, 0, "2001:db8::1", 0), 1);
+		chk("AM-02 ::/128 not v4", match1("::", 128, 0, "192.0.2.1", 0), 0);
+		chk("AM-02 x/0 any v4", match1("192.0.2.7", 0, 0, "203.0.113.1", 0), 1);
+
+		/* AM-03: address-prefix predicate; scope is not compared
+		 * here (interface constraints are enforced by the caller's
+		 * socket/kernel policy, not this helper) */
+		chk("AM-03 fe80::1/128 same scope", match1("fe80::1", 128, 2, "fe80::1", 2), 1);
+		chk("AM-03 fe80::1/128 other scope", match1("fe80::1", 128, 2, "fe80::1", 3), 1);
+		chk("AM-03 fe80::1/128 other host", match1("fe80::1", 128, 2, "fe80::2", 2), 0);
+
+		/* AM-04: invalid prefixes fail closed (never a wildcard) */
+		chk("AM-04 v4 /33 no match", match1("192.0.2.7", 33, 0, "192.0.2.7", 0), 0);
+		chk("AM-04 v4 /-1 no match", match1("192.0.2.7", -1, 0, "192.0.2.7", 0), 0);
+		chk("AM-04 v6 /129 no match", match1("2001:db8::7", 129, 0, "2001:db8::7", 0), 0);
+		/* an invalid node does not hide a later valid one */
+		l = mknode("192.0.2.7", 40, 0);
+		l->next = mknode("192.0.2.7", 32, 0);
+		p = mknode("192.0.2.7", 0, 0);
+		chk("AM-04 bad node then valid host", rcs_matchaddr(l, p->a.ipaddr), 1);
+		rcs_free_addrlist(p);
+		rcs_free_addrlist(l);
 	}
 
 	printf("RC_NET_TEST_FAILS=%d\n", fails);
