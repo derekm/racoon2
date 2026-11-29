@@ -154,6 +154,39 @@ check "global ikev1 switch: ikev1 loads, ikev2 md5 still refused" fail "$C" \
     "remote legacy ikev1 acceptable_kmp ikev1 is RFC-deprecated (IKEv1 RFC 9395 s3 DEPRECATED) - allowed" \
     "remote modern ikev2 kmp_prf_alg HMAC-MD5 is RFC-deprecated"
 
+# 2b. nonce_size bounds (HERMES_NONCE_CONFIG Q2/Q3/Q5): IKEv1 RFC 2409 s5
+#     8..256 bytes is an error; an IKEv2 nonce shorter than half a listed
+#     PRF's key (RFC 7296 s2.10) is a warning and still loads.
+for v in 7 257 -1; do
+	C=$T/v1-nonce$v.conf; base "$C"
+	v1remote legacy 127.0.0.2 "allow_rfc_deprecated on; nonce_size $v;" aes256_cbc >> "$C"
+	check "ikev1 nonce_size $v refused" fail "$C" \
+	    "remote legacy ikev1 nonce size ($v) is out of spec (RFC 2409 s5: 8..256 bytes)"
+done
+for v in 8 256; do
+	C=$T/v1-nonce$v.conf; base "$C"
+	v1remote legacy 127.0.0.2 "allow_rfc_deprecated on; nonce_size $v;" aes256_cbc >> "$C"
+	check "ikev1 nonce_size $v accepted" ok "$C"
+	if grep -qF "nonce size ($v)" "$T/out"; then
+		echo "FAIL ikev1 nonce_size $v: unexpected nonce diagnostic"
+		fail=$((fail + 1))
+	fi
+done
+C=$T/v2-nonce16-sha512.conf; base "$C"
+v2remote modern 127.0.0.3 hmac_sha2_512 | sed 's/kmp_auth_method { psk; };/kmp_auth_method { psk; }; nonce_size 16;/' >> "$C"
+check "ikev2 nonce_size 16 with prf hmac_sha2_512 warns" ok "$C" \
+    "remote modern ikev2 nonce size (16) is shorter than half the HMAC-SHA-512 key size (64); RFC 7296 s2.10 requires at least 32"
+C=$T/v2-nonce32-sha512.conf; base "$C"
+v2remote modern 127.0.0.3 hmac_sha2_512 | sed 's/kmp_auth_method { psk; };/kmp_auth_method { psk; }; nonce_size 32;/' >> "$C"
+check "ikev2 nonce_size 32 with prf hmac_sha2_512" ok "$C"
+if grep -qF "is shorter than half" "$T/out"; then
+	echo "FAIL ikev2 nonce_size 32: unexpected PRF nonce warning"; fail=$((fail + 1))
+fi
+C=$T/v2-nonce15.conf; base "$C"
+v2remote modern 127.0.0.3 hmac_sha2_256 | sed 's/kmp_auth_method { psk; };/kmp_auth_method { psk; }; nonce_size 15;/' >> "$C"
+check "ikev2 nonce_size 15 refused" fail "$C" \
+    "remote modern ikev2 nonce size (15) is out of spec"
+
 # 3. X.509-from-wire trust anchor must be explicit (cert_validate on needs
 #    ca_file XOR cert_trust_system on).
 if command -v openssl >/dev/null 2>&1; then

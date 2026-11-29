@@ -5509,6 +5509,21 @@ ike_conf_check_ikev1(struct rcf_remote *rmconf, int *err, int *warn,
 
 #undef UNSUPPORTED
 
+	/*
+	 * HERMES_NONCE_CONFIG Q2/Q5: RFC 2409 s5 -- "The length of nonce
+	 * payload MUST be between 8 and 256 bytes inclusive."  nonce_size
+	 * is in bytes (eay_set_random(len)); 0 means the default (16).
+	 * Without this check a negative value became a ~4 GiB request.
+	 */
+	if (kmp->nonce_size != 0
+	    && (kmp->nonce_size < 8 || kmp->nonce_size > 256)) {
+		++*err;
+		plog(PLOG_INTERR, PLOGLOC, 0,
+		     "remote %s ikev1 nonce size (%d) is out of spec "
+		     "(RFC 2409 s5: 8..256 bytes)\n",
+		     rm_index, kmp->nonce_size);
+	}
+
 	if (!ikev1_kmp_enc_alg(rmconf)) {
 		++*err;
 		plog(PLOG_INTERR, PLOGLOC, 0,
@@ -6485,6 +6500,40 @@ ike_conf_check_ikev2(struct rcf_remote *rmconf, int *err, int *warn,
 		plog(PLOG_INTERR, PLOGLOC, 0,
 		     "remote %s ikev2 nonce size (%d) is out of spec\n",
 		     rm_index, kmp->nonce_size);
+	}
+
+	/*
+	 * HERMES_NONCE_CONFIG Q3: RFC 7296 s2.10 -- a nonce MUST be at
+	 * least half the key size of the negotiated PRF.  Any PRF listed
+	 * here may be the one negotiated, so warn (the config still loads;
+	 * refusing it would be a behavior change) for each listed PRF the
+	 * effective nonce size is too short for.
+	 */
+	{
+		int nsz = kmp->nonce_size ? kmp->nonce_size
+		    : IKEV2_DEFAULT_NONCE_SIZE;
+		struct algdef *def;
+
+		for (alg = kmp->kmp_prf_alg; alg; alg = alg->next) {
+			for (def = &ikev2_transf_prf[0]; def->racoon_code != 0;
+			    ++def) {
+				if (def->racoon_code != alg->algtype)
+					continue;
+				if ((size_t)nsz * 2 < def->keylen) {
+					++*warn;
+					plog(PLOG_INTWARN, PLOGLOC, 0,
+					     "remote %s ikev2 nonce size (%d) "
+					     "is shorter than half the %s key "
+					     "size (%zu); RFC 7296 s2.10 "
+					     "requires at least %zu\n",
+					     rm_index, nsz,
+					     rct2str(alg->algtype),
+					     def->keylen,
+					     (def->keylen + 1) / 2);
+				}
+				break;
+			}
+		}
 	}
 
 	for (alg = kmp->kmp_enc_alg; alg; alg = alg->next) {
