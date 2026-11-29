@@ -1024,6 +1024,7 @@ int ikev2_decrypt(struct ikev2_sa *, rc_vchar_t *);
 int ikev2_decrypt_local(struct ikev2_sa *, rc_vchar_t *);
 
 int ikev2_cookie_init(void);
+int ikev2_need_cookie(struct rcf_remote *);
 rc_vchar_t *ikev2_cookie(struct sockaddr *, isakmp_cookie_t *);
 void ikev2_cookie_refresh(void);
 void ikev2_respond_with_cookie(rc_vchar_t *, struct sockaddr *,

@@ -1142,6 +1142,39 @@ main(int argc, char *argv[])
 		}
 	}
 
+	/*
+	 * HERMES_IKE_COOKIE_CONFIG Q2: cookie_required set only in the
+	 * default clause applies to a remote that leaves it unset; a
+	 * remote's own setting wins; nothing set -> no cookie.
+	 */
+	{
+		struct rcf_default d;
+		struct rcf_remote dr, r;
+		struct rcf_kmp dk, rk;
+		struct rcf_default *saved = rcf_default_head;
+
+		memset(&d, 0, sizeof(d)); memset(&dr, 0, sizeof(dr));
+		memset(&r, 0, sizeof(r)); memset(&dk, 0, sizeof(dk));
+		memset(&rk, 0, sizeof(rk));
+		d.remote = &dr; dr.ikev2 = &dk; r.ikev2 = &rk;
+		rcf_default_head = &d;
+
+		ck(!ikev2_need_cookie(&r),
+		   "cookie: unset everywhere -> not required");
+		dk.cookie_required = RCT_BOOL_ON;
+		ck(ikev2_need_cookie(&r),
+		   "cookie: default clause cookie_required on -> required");
+		rk.cookie_required = RCT_BOOL_OFF;
+		ck(!ikev2_need_cookie(&r),
+		   "cookie: remote cookie_required off overrides the default");
+		dk.cookie_required = 0;
+		rk.cookie_required = RCT_BOOL_ON;
+		ck(ikev2_need_cookie(&r),
+		   "cookie: remote cookie_required on -> required");
+		ck(!ikev2_need_cookie(NULL), "cookie: no conf -> not required");
+		rcf_default_head = saved;
+	}
+
 	if (fails) {
 		printf("notifytest: %d FAILURE(S)\n", fails);
 		return 1;

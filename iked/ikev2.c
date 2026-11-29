@@ -194,6 +194,22 @@ ikev2_init(void)
 	return 0;
 }
 
+/*
+ * HERMES_IKE_COOKIE_CONFIG Q2: does an IKE_SA_INIT request from a peer
+ * matched to conf need a COOKIE?  Read cookie_required through
+ * ikev2_cookie_required() so "default { remote { ikev2 {
+ * cookie_required on; }; }; }" applies to remotes that do not set it
+ * (the responder used to read conf->ikev2->cookie_required directly and
+ * ignored the default clause).
+ */
+int
+ikev2_need_cookie(struct rcf_remote *conf)
+{
+	if (ikev2_under_attack)
+		return 1;
+	return conf != NULL && ikev2_cookie_required(conf) == RCT_BOOL_ON;
+}
+
 /*ARGSUSED*/
 static void
 ikev2_periodic_task(void *param)
@@ -371,8 +387,7 @@ ikev2_input(rc_vchar_t *packet, struct sockaddr *remote, struct sockaddr *local)
 			}
 		}
 
-		need_cookie = (ikev2_under_attack ||
-			(conf && conf->ikev2->cookie_required == RCT_BOOL_ON));
+		need_cookie = ikev2_need_cookie(conf);
 		has_cookie = (ikehdr->next_payload == IKEV2_PAYLOAD_NOTIFY &&
 			get_notify_type((struct ikev2payl_notify*)first_payload) == IKEV2_COOKIE);
 		if (has_cookie) {
