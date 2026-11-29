@@ -40,6 +40,15 @@ void *__wrap_malloc(size_t n)
 	return __real_malloc(n);
 }
 
+/* IE-05: count interface enumerations */
+extern int __real_getifaddrs(struct ifaddrs **);
+static int g_ngetifaddrs;
+int __wrap_getifaddrs(struct ifaddrs **p)
+{
+	g_ngetifaddrs++;
+	return __real_getifaddrs(p);
+}
+
 static int ismacro(const char *s, size_t l)
 {
 	rc_vchar_t v;
@@ -284,6 +293,61 @@ static void test_filters(void)
 	}
 }
 
+/* IE-05: one snapshot per expansion; order and scope kept */
+static void test_ifaddr_snapshot(void)
+{
+	struct ifaddrs *ifa0, *ifap;
+	struct rc_addrlist *l, *p;
+	int n_v6 = 0, ok = 1, n = 0;
+
+	g_ngetifaddrs = 0;
+	l = getifaddrlist(AF_UNSPEC, NULL);
+	CHECK(g_ngetifaddrs == 1, "IE-05: one getifaddrs() per expansion");
+	if (__real_getifaddrs(&ifa0) != 0) {
+		CHECK(0, "IE-05: reference enumeration");
+		return;
+	}
+	p = l;
+	for (ifap = ifa0; ifap; ifap = ifap->ifa_next) {
+		const struct sockaddr *sa = ifap->ifa_addr;
+
+		if (sa == NULL || (sa->sa_family != AF_INET &&
+		    sa->sa_family != AF_INET6))
+			continue;
+		if (sa->sa_family == AF_INET6) {
+			n_v6++;
+#ifdef __linux__
+			if (linux_ifaddr6_tentative(ifap->ifa_name,
+			    &((const struct sockaddr_in6 *)sa)->sin6_addr))
+				continue;
+#else
+			if (!suitable_ifaddr6(ifap->ifa_name, sa))
+				continue;
+#endif
+		}
+		if (p == NULL || p->a.ipaddr->sa_family != sa->sa_family ||
+		    rcs_cmpsa_wop(p->a.ipaddr, sa) != 0) {
+#ifdef __KAME__
+			/* KAME scope restore rewrites link-local bytes 2..3 */
+			if (p && sa->sa_family == AF_INET6) {
+				p = p->next;
+				n++;
+				continue;
+			}
+#endif
+			ok = 0;
+			break;
+		}
+		p = p->next;
+		n++;
+	}
+	CHECK(ok && p == NULL, "IE-05: snapshot order and filtering unchanged");
+	printf("      (%d addresses, %d IPv6 candidates, %d enumeration)\n",
+	    n, n_v6, g_ngetifaddrs);
+	freeifaddrs(ifa0);
+	rcs_free_addrlist(l);
+}
+
 int
 main(void)
 {
@@ -293,6 +357,7 @@ main(void)
 	test_grammar();
 	test_matrix();
 	test_filters();
+	test_ifaddr_snapshot();
 	printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
 	return g_failures ? 1 : 0;
 }

@@ -80,6 +80,9 @@ static int if_maxindex (void);
 
 static int suitable_ifaddr (const char *, const struct sockaddr *);
 static int suitable_ifaddr6 (const char *, const struct sockaddr *);
+#ifdef __linux__
+static int linux_ifaddr6_tentative (const char *, const struct in6_addr *);
+#endif
 
 static struct rcs_addrmacro {
 	const char *macro;
@@ -466,7 +469,11 @@ out:
 static struct rc_addrlist *
 getifaddrlist(int family, const char *ifname)
 {
-	struct rc_addrlist *new_head = 0, *new = 0, *p;
+	/* IE-05: appends go through a tail pointer (order unchanged).
+	 * NULL means "nothing eligible" as well as "enumeration failed";
+	 * rcs_getifaddrlist() reports both as -1 and its callers treat them
+	 * alike (no usable local address), so the distinction is not kept. */
+	struct rc_addrlist *new_head = 0, *new = 0, **tailp = &new_head;
 	struct sockaddr_in6 *sin6;
 #ifdef HAVE_GETIFADDRS
 	struct ifaddrs *ifa0, *ifap;
@@ -490,6 +497,17 @@ getifaddrlist(int family, const char *ifname)
 		if (family != AF_UNSPEC &&
 		    ifap->ifa_addr->sa_family != family)
 			continue;
+#ifdef __linux__
+		/* IE-05: this entry comes from the snapshot being walked, so
+		 * suitable_ifaddr6()'s second getifaddrs() (one per IPv6
+		 * candidate) only re-proved that it exists; check the DAD
+		 * state directly.  Same policy, one enumeration. */
+		if (ifap->ifa_addr->sa_family == AF_INET6) {
+			if (linux_ifaddr6_tentative(ifap->ifa_name,
+			    &((struct sockaddr_in6 *)ifap->ifa_addr)->sin6_addr))
+				continue;
+		} else
+#endif
 		if (!suitable_ifaddr(ifap->ifa_name, ifap->ifa_addr))
 			continue;
 		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
@@ -552,12 +570,8 @@ getifaddrlist(int family, const char *ifname)
 			}
 #endif
 		}
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
+		*tailp = new;
+		tailp = &new->next;
 	}
 	freeifaddrs(ifa0);
 #else /*!HAVE_GETIFADDRS*/
@@ -635,12 +649,8 @@ getifaddrlist(int family, const char *ifname)
 				sin6->sin6_addr.s6_addr[3] = 0;
 			}
 		}
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
+		*tailp = new;
+		tailp = &new->next;
 	}
 	rc_free(iflist);
 #undef RCF_IFREQ_LEN
