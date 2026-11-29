@@ -258,7 +258,12 @@ free_addrlist(struct rc_addrlist *n)
 		rc_vfree(n->a.vstr);
 		break;
 	default:
-		return;		/* XXX fatal error ? */
+		/*
+		 * HERMES_CONFIG_ADDRLIST_COPY DC-02: an unknown type has no
+		 * payload we know how to release, but the node itself must
+		 * still be freed (returning here leaked it).
+		 */
+		break;
 	}
 	rc_free(n);
 }
@@ -1199,6 +1204,8 @@ rcs_sa2str_wop(const struct sockaddr *sa)
 	if (sa == NULL)
 		return NULL;
 	addr = rbuf_getlb();
+	if (addr == NULL)
+		return "error";	/* HERMES_ADDRESS_FORMATTING AF-03 */
 	if (getnameinfo(sa, (socklen_t)SA_LEN(sa), addr->v, (socklen_t)addr->l,
 	    NULL, 0, niflags))
 		return "error";
@@ -1216,14 +1223,21 @@ rcs_sa2str(const struct sockaddr *sa)
 		return NULL;
 	addr = rbuf_getlb();
 	port = rbuf_getsb();
+	/*
+	 * HERMES_ADDRESS_FORMATTING AF-03: every one of the ~160 callers
+	 * passes the result straight to a "%s" conversion and none checks
+	 * for NULL, so a non-NULL input always yields a printable string
+	 * (NULL is reserved for a NULL input).  Scratch-ring OOM (RB-03)
+	 * reports itself instead of handing printf a NULL.
+	 */
 	if (addr == NULL || port == NULL)
-		return NULL;	/* scratch ring exhausted (OOM), RB-03 */
+		return "error[nomem]";
 	if (getnameinfo(sa, (socklen_t)SA_LEN(sa), addr->v, (socklen_t)addr->l,
 	    port->v, (socklen_t)port->l, niflags))
 		return "error[error]";
 	vbuf = rbuf_getvb(strlen(addr->v) + strlen(port->v) + 4);
 	if (vbuf == NULL)
-		return NULL;	/* scratch ring exhausted (OOM), RB-03 */
+		return "error[nomem]";	/* RB-03 / AF-03 */
 	snprintf(vbuf->s, vbuf->l, "%s[%s]", addr->s, port->s);
 
 	return vbuf->v;
