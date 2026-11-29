@@ -334,5 +334,6 @@ TESTS += sd_listenfds_test
 check_PROGRAMS += sd_listenfds_test
 sd_listenfds_test_SOURCES = sd_listenfds_test.c
 sd_listenfds_test_LDADD = sd_listenfds.lo $(LTLIBOBJS)
+sd_listenfds_test_LDFLAGS = -Wl,--wrap=fcntl -Wl,--wrap=fcntl64
 
 BUILT_SOURCES = cfparse.h

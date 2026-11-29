@@ -18,8 +18,18 @@ int rc_parse_act_meta(const char *, int *);
 /*
  * Consume one inherited fd matching family + socktype.
  * port_host is host-order UDP/TCP port; 0 matches any (unix).
- * Returns fd, or -1 if none left.
+ * Stream sockets must be listening.  Returns fd, or -1 with errno ENOENT
+ * if none is suitable (first match, no address check).
  */
 int rc_take_listenfd(int family, int socktype, int port_host);
+
+/*
+ * SA-03: consume the inherited fd that serves *want: same family, type
+ * and (inet) port; exact address preferred, else a wildcard-bound socket,
+ * never one bound to another specific address.  AF_UNIX prefers the same
+ * path, else any listening unix socket.  -1 / ENOENT when none fits.
+ */
+struct sockaddr;
+int rc_take_listenfd_addr(const struct sockaddr *want, int socktype);
 
 #endif

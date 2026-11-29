@@ -504,8 +504,22 @@ isakmp_open_address(struct sockaddr *addr, int port)
 	{
 		int useport = (port == 0) ? isakmp_port : port;
 
-		inherited = rc_take_listenfd(SOCKADDR_FAMILY(sa),
-		    SOCK_DGRAM, useport);
+		struct sockaddr_storage want;
+
+		/* SA-03: adopt only the activation socket that serves this
+		 * address (exact, or wildcard-bound), never one bound to a
+		 * different address on the same port */
+		memset(&want, 0, sizeof(want));
+		memcpy(&want, sa, SOCKADDR_LEN(sa) <= sizeof(want) ?
+		    SOCKADDR_LEN(sa) : sizeof(want));
+		if (SOCKADDR_FAMILY(sa) == AF_INET)
+			((struct sockaddr_in *)&want)->sin_port =
+			    htons(useport);
+		else if (SOCKADDR_FAMILY(sa) == AF_INET6)
+			((struct sockaddr_in6 *)&want)->sin6_port =
+			    htons(useport);
+		inherited = rc_take_listenfd_addr(
+		    (struct sockaddr *)&want, SOCK_DGRAM);
 		if (inherited >= 0) {
 			close(sock);
 			sock = -1;
