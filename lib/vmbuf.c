@@ -198,8 +198,12 @@ rc_vfreez(rc_vchar_t *var)
 	if (var->v) {
 		/* Always cleanse key material, debug builds included (L3):
 		 * a -DDEBUG build must not leave secret bytes in freed heap
-		 * beyond the first scratch use. */
-		memset(var->v, 0, var->l);
+		 * beyond the first scratch use.  AM-03: the wipe goes through
+		 * rc_vcleanse (volatile stores), because a memset immediately
+		 * before free is a dead store the optimizer may drop.  Copies
+		 * an earlier rc_vrealloc left in freed heap are outside this
+		 * wipe. */
+		rc_vcleanse(var);
 		rc_free(var->v);
 	}
 

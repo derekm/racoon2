@@ -123,10 +123,41 @@ void *__wrap_realloc(void *p, size_t n)
 	}
 	return __real_realloc(p, n);
 }
+/* AM-03: when set, the bytes of this block are inspected as it is freed */
+static void *g_watch;
+static size_t g_watch_len;
+static int g_watch_seen, g_watch_clean;
 void __wrap_free(void *p)
 {
 	s_free_count++;
+	if (p != NULL && p == g_watch) {
+		size_t i;
+
+		g_watch_seen = 1;
+		g_watch_clean = 1;
+		for (i = 0; i < g_watch_len; i++)
+			if (((volatile unsigned char *)p)[i] != 0)
+				g_watch_clean = 0;
+		g_watch = NULL;
+	}
 	__real_free(p);
+}
+
+/* AM-03: rc_vfreez wipes the bytes in a way the optimizer cannot drop
+ * (a plain memset before free is a dead store at -O2). */
+static void
+test_vfreez_wipes(void)
+{
+	rc_vchar_t *k = rc_vnew("secret-key-material-0123456789", 30);
+
+	CHECK(k != NULL);
+	if (k == NULL)
+		return;
+	g_watch = k->v;
+	g_watch_len = k->l;
+	g_watch_seen = g_watch_clean = 0;
+	rc_vfreez(k);
+	CHECK(g_watch_seen && g_watch_clean);
 }
 
 /* ---------- VB-01 : wrap past SIZE_MAX must be rejected ---------- */
@@ -659,6 +690,7 @@ main(int ac, char **av)
 	test_vrealloc_zero_sentinel_oom();
 	test_vreallocf_zero_sentinel_oom();
 	test_cleanse();
+	test_vfreez_wipes();
 	test_scratch_reuse();
 
 	/* wrap-rejections (must see NULL, original untouched) */
