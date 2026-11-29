@@ -162,6 +162,25 @@ addresspool_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 addresspool_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free
 
+# cfcopy_test exercises the lib/cfsetup.c configuration deep-copy and
+# destructor paths (Hermes review pass 2026-11-28: DC-01..03, ID-01, AL-01,
+# PK-01, SCOPY-01/02, HS-01/02, HP-01/02, IPC-01/02, SA-01 and the kmp copy
+# audit: mobility_role, peers_kmp_port, mip6_home_prefix).  It parses
+# private mkdtemp() fixtures, pins the copied values, then fails every
+# allocation of rcf_get_remotebyindex/rcf_get_selectorlist/rcf_read in turn
+# and requires the exact pre-call set of live blocks afterwards
+# (--wrap=malloc/calloc/realloc/strdup/free tracking, strict without a
+# sanitizer; LSan adds to it on the ASan lane).  No kernel state touched.
+TESTS += cfcopy_test
+check_PROGRAMS += cfcopy_test
+cfcopy_test_SOURCES = cfcopy_test.c
+cfcopy_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
+	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
+	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
+	$(LTLIBOBJS) -lpcap -lpthread
+cfcopy_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
+	-Wl,--wrap=strdup -Wl,--wrap=free -Wl,--wrap=rcf_parse
+
 # rc_net_test exercises lib/rc_net.c comparators and mask builders with
 # synthetic lists (CM-01..CM-04): rcs_addrlist_cmp multiset symmetry and
 # duplicate-reuse regression, all 33 IPv4 prefix masks, and zero-on-invalid

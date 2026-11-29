@@ -1,0 +1,497 @@
+/* $Id$ */
+/*
+ * cfcopy_test.c -- regression tests for the lib/cfsetup.c configuration
+ * deep-copy and destructor paths (Hermes review pass 2026-11-28).
+ *
+ *   copy     rcf_get_remotebyindex() returns every configured kmp member,
+ *            incl. mobility_role, peers_kmp_port and the MIP6 home prefix
+ *            (copy audit; HERMES_IKE_MOBILITY_CONFIG Q3, POLICY_COPY_ROLLBACK
+ *            PC-01), the hook scripts (HS-01) and multi-node lists.
+ *   oom      every single-allocation failure inside rcf_get_remotebyindex()
+ *            and rcf_get_selectorlist() fails the call and leaves exactly
+ *            the allocations that existed before it (DC-01/02, ID-01,
+ *            AL-01, PK-01, SCOPY-02, HS-01); every success is released by
+ *            rcf_free_remote()/rcf_free_selector() without residue
+ *            (HS-02, SCOPY-01, cfg_dns/dhcp/nbns/mip6/application_version).
+ *   script   a repeated hook event keeps last-wins semantics and releases
+ *            the replaced string (HP-01).
+ *   reject   a config rejected for two ESP SAs in one ipsec, or failing
+ *            mid-parse on injected OOM, leaks nothing (IPC-01/02, SA-01,
+ *            rcf_fix_alglist keylen path).
+ *
+ * Leak accounting: malloc/calloc/realloc/strdup/free are wrapped
+ * (--wrap) and every live block is tracked, so the test is strict without
+ * a sanitizer; the ASan lane adds LeakSanitizer on top.  Fixtures are
+ * written to a private mkdtemp() directory; nothing live is read.
+ */
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#include "racoon.h"
+#include "script.h"
+
+/* ---------------- allocation tracking + fault injection ---------------- */
+extern void *__real_malloc(size_t);
+extern void *__real_calloc(size_t, size_t);
+extern void *__real_realloc(void *, size_t);
+extern void __real_free(void *);
+
+#define TRK_SLOTS 65536
+static void *g_live[TRK_SLOTS];
+static void *g_live_ra[TRK_SLOTS];	/* allocation call site (debug) */
+static void *g_ra;
+static long g_nlive = 0;
+static long g_count = 0;	/* allocations since arm */
+static long g_fail_at = 0;	/* fail the Nth allocation after arm (1-based) */
+static int g_track = 0;
+
+static unsigned trk_hash(void *p)
+{
+	unsigned long v = (unsigned long)p;
+	return (unsigned)((v >> 4) ^ (v >> 20)) & (TRK_SLOTS - 1);
+}
+static void trk_add(void *p)
+{
+	unsigned h;
+	if (!p || !g_track) return;
+	for (h = trk_hash(p); g_live[h]; h = (h + 1) & (TRK_SLOTS - 1))
+		;
+	g_live[h] = p;
+	g_live_ra[h] = g_ra;
+	g_nlive++;
+}
+static void trk_del(void *p)
+{
+	unsigned h, j, k;
+	if (!p) return;
+	for (h = trk_hash(p); g_live[h]; h = (h + 1) & (TRK_SLOTS - 1)) {
+		if (g_live[h] != p) continue;
+		/* backward-shift deletion keeps probe chains intact */
+		g_live[h] = NULL; g_nlive--;
+		for (j = (h + 1) & (TRK_SLOTS - 1); g_live[j];
+		     j = (j + 1) & (TRK_SLOTS - 1)) {
+			k = trk_hash(g_live[j]);
+			if ((j > h && (k <= h || k > j)) ||
+			    (j < h && (k <= h && k > j))) {
+				g_live[h] = g_live[j]; g_live_ra[h] = g_live_ra[j];
+				g_live[j] = NULL; h = j;
+			}
+		}
+		return;
+	}
+}
+static int inject(void)
+{
+	if (!g_fail_at) return 0;
+	if (++g_count == g_fail_at) return 1;
+	return 0;
+}
+void *__wrap_malloc(size_t sz)
+{
+	void *p;
+	if (inject()) return NULL;
+	if (!g_ra) g_ra = __builtin_return_address(0);
+	p = __real_malloc(sz); trk_add(p); g_ra = NULL; return p;
+}
+void *__wrap_calloc(size_t n, size_t sz)
+{
+	void *p;
+	if (inject()) return NULL;
+	g_ra = __builtin_return_address(0);
+	p = __real_calloc(n, sz); trk_add(p); g_ra = NULL; return p;
+}
+void *__wrap_realloc(void *o, size_t sz)
+{
+	void *p;
+	if (inject()) return NULL;
+	p = __real_realloc(o, sz);
+	if (p) { trk_del(o); trk_add(p); }
+	return p;
+}
+char *__wrap_strdup(const char *s)
+{
+	size_t l = strlen(s) + 1;
+	char *p;
+	g_ra = __builtin_return_address(0);
+	p = __wrap_malloc(l);
+	if (p) memcpy(p, s, l);
+	return p;
+}
+/*
+ * The flex/yacc front end treats OOM as fatal (YY_FATAL_ERROR exits), so
+ * the rcf_read sweep injects only into the rcf_fix_*() stage that runs
+ * after rcf_parse() returns: parse with injection suspended.
+ */
+extern int __real_rcf_parse(const char *);
+int __wrap_rcf_parse(const char *file)
+{
+	long save = g_fail_at;
+	int rc;
+
+	g_fail_at = 0;
+	rc = __real_rcf_parse(file);
+	g_fail_at = save;
+	return rc;
+}
+
+void __wrap_free(void *p)
+{
+	trk_del(p);
+	__real_free(p);
+}
+
+/*
+ * The rbuf variable-buffer ring frees and reallocates a slot on every
+ * rc_vmem2str()/log call, so its population drifts by design.  Re-fill
+ * every slot with a fresh 1-byte buffer (injection disarmed) before each
+ * snapshot so the ring always contributes the same number of blocks.
+ */
+#define RING_VNUM 4
+static long live_now(void)
+{
+	int i;
+	for (i = 0; i < RING_VNUM; i++)
+		(void)rbuf_getvb(1);
+	return g_nlive;
+}
+
+/* ---------------- harness ---------------- */
+static int g_failures = 0;
+#define CHECK(cond, name) \
+	do { if (cond) printf("ok:   %s\n", name); \
+	     else { printf("FAIL: %s\n", name); g_failures++; } } while (0)
+
+static char g_dir[] = "/tmp/cfcopy_test.XXXXXX";
+
+static const char *write_conf(const char *name, const char *body)
+{
+	static char path[256];
+	FILE *fp;
+
+	snprintf(path, sizeof(path), "%s/%s", g_dir, name);
+	if ((fp = fopen(path, "w")) == NULL) { perror(path); exit(1); }
+	fputs(body, fp);
+	fclose(fp);
+	return path;
+}
+
+static const char CONF_OK[] =
+"remote cc_rm {\n"
+"	acceptable_kmp { ikev2; };\n"
+"	ikev2 {\n"
+"		passive on;\n"
+"		peers_ipaddr { \"192.0.2.1\"; \"192.0.2.2\"; \"2001:db8::3\"; };\n"
+"		peers_kmp_port \"4500\";\n"
+"		my_id fqdn \"me.example\";\n"
+"		peers_id fqdn \"peer.example\";\n"
+"		kmp_enc_alg { aes256_cbc; aes128_cbc; };\n"
+"		kmp_hash_alg { hmac_sha2_256; hmac_sha2_384; };\n"
+"		kmp_dh_group { modp2048; ecp256; };\n"
+"		kmp_auth_method { psk; rsasig; };\n"
+"		pre_shared_key \"/nonexistent/cc.psk\";\n"
+"		mobility_role agent;\n"
+"		script { phase1_up \"/bin/first\";\n"
+"			 phase1_up \"/bin/up\";\n"
+"			 phase2_down \"/bin/down\"; };\n"
+"		provide {\n"
+"			dns { \"192.0.2.53\"; \"2001:db8::53\"; };\n"
+"			dhcp { \"192.0.2.67\"; };\n"
+"			nbns { \"192.0.2.137\"; };\n"
+"			application_version \"cfcopy\";\n"
+"			mip6_home_prefix \"2001:db8:1::/64\";\n"
+"		};\n"
+"	};\n"
+"	selector_index cc_sel;\n"
+"};\n"
+"selector cc_sel {\n"
+"	direction outbound;\n"
+"	src \"10.0.0.0/24\";\n"
+"	dst \"10.0.1.0/24\";\n"
+"	tagged \"cctag\";\n"
+"	policy_index cc_pol;\n"
+"};\n"
+"selector cc_sel2 {\n"
+"	direction inbound;\n"
+"	src \"10.0.1.0/24\";\n"
+"	dst \"10.0.0.0/24\";\n"
+"	tagged \"cctag2\";\n"
+"	policy_index cc_pol;\n"
+"};\n"
+"policy cc_pol {\n"
+"	action auto_ipsec;\n"
+"	remote_index cc_rm;\n"
+"	ipsec_mode tunnel;\n"
+"	ipsec_index { cc_ips; };\n"
+"	ipsec_level require;\n"
+"	peers_sa_ipaddr \"192.0.2.1\";\n"
+"	my_sa_ipaddr \"192.0.2.100\";\n"
+"};\n"
+"ipsec cc_ips {\n"
+"	ipsec_sa_lifetime_time 3600 sec;\n"
+"	sa_index cc_esp;\n"
+"};\n"
+"sa cc_esp {\n"
+"	sa_protocol esp;\n"
+"	esp_enc_alg { aes256_cbc; aes128_cbc; };\n"
+"	esp_auth_alg { hmac_sha2_256; };\n"
+"};\n";
+
+/* IPC-02: two ESP SAs in one ipsec -> "multiple ... defined" rejection */
+static const char CONF_DUP_SA[] =
+"remote d_rm { acceptable_kmp { ikev2; }; ikev2 { passive on; }; };\n"
+"selector d_sel { direction outbound; src \"10.0.0.0/24\";\n"
+"	dst \"10.0.1.0/24\"; policy_index d_pol; };\n"
+"policy d_pol { action auto_ipsec; remote_index d_rm; ipsec_mode transport;\n"
+"	ipsec_index { d_ips; }; ipsec_level require; };\n"
+"ipsec d_ips { sa_index { d_esp1; d_esp2; }; };\n"
+"sa d_esp1 { sa_protocol esp; esp_enc_alg { aes128_cbc; };\n"
+"	esp_auth_alg { hmac_sha2_256; }; };\n"
+"sa d_esp2 { sa_protocol esp; esp_enc_alg { aes256_cbc; };\n"
+"	esp_auth_alg { hmac_sha2_256; }; };\n";
+
+/* rcf_fix_addrlist: an error on the SECOND element used to double free */
+static const char CONF_BAD_2ND_PORT[] =
+"remote b_rm { acceptable_kmp { ikev2; }; ikev2 { passive on;\n"
+"	peers_ipaddr { \"192.0.2.1\"; \"192.0.2.2\" port \"notaport\"; }; }; };\n";
+static const char CONF_BAD_2ND_FILE[] =
+"remote b_rm { acceptable_kmp { ikev2; }; ikev2 { passive on;\n"
+"	peers_ipaddr { \"192.0.2.1\"; \"192.0.2.2\" port \"99999\"; }; }; };\n";
+
+static int count_addr(struct rc_addrlist *a) { int n = 0; for (; a; a = a->next) n++; return n; }
+static int count_alg(struct rc_alglist *a) { int n = 0; for (; a; a = a->next) n++; return n; }
+
+static void free_sel_list(struct rcf_selector *s)
+{
+	struct rcf_selector *nx;
+	for (; s; s = nx) { nx = s->next; rcf_free_selector(s); }
+}
+
+static void test_copy(void)
+{
+	struct rcf_remote *rm = NULL;
+	struct rcf_kmp *k;
+	rc_vchar_t *idx = rc_str2vmem("cc_rm");
+	int rc = rcf_get_remotebyindex(idx, &rm);
+
+	CHECK(rc == 0 && rm && rm->ikev2, "copy: remote cc_rm copied");
+	if (rc || !rm || !rm->ikev2) { rc_vfree(idx); return; }
+	k = rm->ikev2;
+	CHECK(k->mobility_role == RCT_MOB_HA, "copy: mobility_role survives the copy");
+	CHECK(k->peers_kmp_port == 4500, "copy: peers_kmp_port survives the copy");
+	CHECK(k->cfg_mip6prefix != NULL && count_addr(k->cfg_mip6prefix) == 1,
+	    "copy: mip6_home_prefix survives the copy");
+	CHECK(count_addr(k->peers_ipaddr) == 3, "copy: 3 peers_ipaddr in order");
+	CHECK(count_addr(k->cfg_dns) == 2 && count_addr(k->cfg_dhcp) == 1 &&
+	    count_addr(k->cfg_nbns) == 1, "copy: dns/dhcp/nbns lists");
+	CHECK(k->application_version != NULL, "copy: application_version");
+	CHECK(count_alg(k->kmp_enc_alg) == 2 && count_alg(k->kmp_auth_method) == 2,
+	    "copy: algorithm lists complete");
+	CHECK(k->script[SCRIPT_PHASE1_UP] &&
+	    strcmp(k->script[SCRIPT_PHASE1_UP], "/bin/up") == 0,
+	    "script: repeated phase1_up is last-wins (HP-01)");
+	CHECK(k->script[SCRIPT_PHASE2_DOWN] &&
+	    strcmp(k->script[SCRIPT_PHASE2_DOWN], "/bin/down") == 0,
+	    "copy: phase2_down hook copied (HS-01)");
+	rcf_free_remote(rm);
+	rc_vfree(idx);
+}
+
+static void sweep_remote(void)
+{
+	rc_vchar_t *idx = rc_str2vmem("cc_rm");
+	long n, before, fails = 0, leaks = 0, hit_ok = 0;
+
+	for (n = 1; n < 4000; n++) {
+		struct rcf_remote *rm = NULL;
+		int rc;
+
+		before = live_now();
+		g_count = 0; g_fail_at = n;
+		rc = rcf_get_remotebyindex(idx, &rm);
+		g_fail_at = 0;
+		if (rc == 0) {
+			if (g_count < n) {	/* nothing was failed: done */
+				rcf_free_remote(rm);
+				if (live_now() != before) leaks++;
+				hit_ok = 1;
+				break;
+			}
+			/* an allocation failed yet the copy "succeeded" */
+			printf("  remote copy returned success with alloc #%ld failed\n", n);
+			fails++;
+			rcf_free_remote(rm);
+		}
+		if (live_now() != before) {
+			printf("  remote copy: alloc #%ld failure leaked %ld blocks\n",
+			    n, live_now() - before);
+			leaks++;
+		}
+	}
+	CHECK(hit_ok && n > 20, "oom: remote sweep reached an unfailed copy");
+	CHECK(fails == 0, "oom: every failed remote allocation fails the copy (HS-01)");
+	CHECK(leaks == 0, "oom: remote copy failure paths free everything (DC/ID/AL/PK, HS-02)");
+	rc_vfree(idx);
+}
+
+static void sweep_selectorlist(void)
+{
+	long n, before, leaks = 0, fails = 0, hit_ok = 0;
+
+	for (n = 1; n < 8000; n++) {
+		struct rcf_selector *sl = NULL;
+		int rc;
+
+		before = live_now();
+		g_count = 0; g_fail_at = n;
+		rc = rcf_get_selectorlist(&sl);
+		g_fail_at = 0;
+		if (rc == 0) {
+			if (g_count < n) {
+				free_sel_list(sl);
+				if (live_now() != before) leaks++;
+				hit_ok = 1;
+				break;
+			}
+			printf("  selectorlist returned success with alloc #%ld failed\n", n);
+			fails++;
+			free_sel_list(sl);
+		}
+		if (live_now() != before) {
+			printf("  selectorlist: alloc #%ld failure leaked %ld blocks\n",
+			    n, live_now() - before);
+			leaks++;
+		}
+	}
+	CHECK(hit_ok && n > 20, "oom: selectorlist sweep reached an unfailed copy");
+	CHECK(fails == 0, "oom: every failed selector allocation fails the list");
+	CHECK(leaks == 0, "oom: selectorlist rollback frees the whole prefix (SCOPY-01/02)");
+}
+
+static void test_free_balance(void)
+{
+	struct rcf_selector *sl = NULL;
+	long before = live_now();
+
+	CHECK(rcf_get_selectorlist(&sl) == 0 && sl && sl->next,
+	    "copy: two selectors listed");
+	CHECK(sl && sl->tagged != NULL, "copy: selector tagged copied");
+	free_sel_list(sl);
+	CHECK(live_now() == before, "free: selector destructor releases tagged (SCOPY-01)");
+}
+
+static void test_reject_dup_sa(void)
+{
+	const char *p = write_conf("dup.conf", CONF_DUP_SA);
+	long before = live_now();
+	struct rcf_selector *sl = NULL;
+	int rc;
+
+	/* the SA set is built when the policy is resolved */
+	rc = rcf_read(p, 0);
+	if (rc == 0) {
+		rc = rcf_get_selectorlist(&sl);
+		if (rc == 0)
+			free_sel_list(sl);
+	}
+	rcf_clean();
+	CHECK(rc != 0, "reject: two ESP SAs in one ipsec are rejected");
+	CHECK(live_now() == before, "reject: duplicate-SA rejection frees the SA (IPC-02)");
+}
+
+static void test_bad_second_element(void)
+{
+	long before = live_now();
+	int rc1, rc2;
+
+	rc1 = rcf_read(write_conf("bad1.conf", CONF_BAD_2ND_PORT), 0);
+	rcf_clean();
+	rc2 = rcf_read(write_conf("bad2.conf", CONF_BAD_2ND_FILE), 0);
+	rcf_clean();
+	CHECK(rc1 != 0 && rc2 != 0, "reject: bad port on the 2nd list element");
+	CHECK(live_now() == before,
+	    "reject: 2nd-element error frees the list once (no double free)");
+}
+
+static void sweep_read(const char *path)
+{
+	long n, before, leaks = 0;
+	int hit_ok = 0;
+
+	for (n = 1; n < 20000; n++) {
+		int rc;
+
+		before = live_now();
+		g_count = 0; g_fail_at = n;
+		rc = rcf_read(path, 0);
+		g_fail_at = 0;
+		if (rc == 0 && g_count < n) { rcf_clean(); hit_ok = 1;
+			if (live_now() != before) leaks++;
+			break; }
+		rcf_clean();
+		if (live_now() != before) {
+			if (leaks < 10)
+				printf("  rcf_read: alloc #%ld failure leaked %ld blocks\n",
+				    n, live_now() - before);
+			leaks++;
+		}
+	}
+	CHECK(hit_ok, "oom: rcf_read sweep reached an unfailed parse");
+	CHECK(leaks == 0, "oom: rcf_read failure paths leak nothing (IPC-01, SA-01, alglist)");
+}
+
+int
+main(int argc, char **argv)
+{
+	const char *conf;
+
+	(void)argc;
+	if (mkdtemp(g_dir) == NULL) { perror("mkdtemp"); return 1; }
+	if (rbuf_init(8, 80, 4, 160, 4)) { printf("rbuf_init failed\n"); return 1; }
+	plog_setmode(getenv("CFCOPY_VERBOSE") ? RCT_LOGMODE_DEBUG : RCT_LOGMODE_NORMAL, getenv("CFCOPY_VERBOSE") ? NULL : "/dev/null", argv[0], 1, getenv("CFCOPY_VERBOSE") != NULL);
+	conf = write_conf("ok.conf", CONF_OK);
+	g_track = 1;
+	if (rcf_read(conf, getenv("CFCOPY_VERBOSE") ? RCF_PARSE_DEBUG : 0)) {
+		printf("FAIL: fixture config parse\n");
+		return 1;
+	}
+	test_copy();
+	test_free_balance();
+	sweep_remote();
+	sweep_selectorlist();
+	rcf_clean();
+	test_reject_dup_sa();
+	test_bad_second_element();
+	if (getenv("CFCOPY_READ_N")) {	/* debug: one injected read, then LSan */
+		static void *snap[TRK_SLOTS];
+		unsigned i;
+		live_now();
+		memcpy(snap, g_live, sizeof(snap));
+		g_count = 0; g_fail_at = atol(getenv("CFCOPY_READ_N"));
+		(void)rcf_read(write_conf("ok3.conf", CONF_OK), 0);
+		g_fail_at = 0; rcf_clean(); live_now();
+		for (i = 0; i < TRK_SLOTS; i++)
+			if (g_live[i] && g_live[i] != snap[i])
+				printf("new live block %p from %p\n", g_live[i], g_live_ra[i]);
+		return 0;
+	}
+	if (getenv("CFCOPY_SKIP_READ_SWEEP") == NULL)
+		sweep_read(write_conf("ok2.conf", CONF_OK));
+	g_track = 0;
+	unlink(conf);
+	{ char b[300]; snprintf(b, sizeof(b), "%s/dup.conf", g_dir); unlink(b);
+	  snprintf(b, sizeof(b), "%s/ok2.conf", g_dir); unlink(b);
+	  snprintf(b, sizeof(b), "%s/bad1.conf", g_dir); unlink(b);
+	  snprintf(b, sizeof(b), "%s/bad2.conf", g_dir); unlink(b); }
+	rmdir(g_dir);
+	printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
+	return g_failures ? 1 : 0;
+}

@@ -1256,10 +1256,34 @@ rcf_fix_peers_kmp_port(struct cf_list *head, void *dst0)
 {
 	struct rcf_kmp *dst = (struct rcf_kmp *)dst0;
 
+	rc_vchar_t *v = 0;
+	const char *str;
+	char *ep = "";
+	long port;
+
 	if (rcf_check_cfd(head, CFD_PEERS_KMP_PORT))
 		return -1;
-	if (rcf_fix_number(head->nextp, &dst->peers_kmp_port))
+	/*
+	 * copy-audit 2026-11-28: the grammar only produces
+	 * "peers_kmp_port <string>;", but this setter used to demand a
+	 * CFT_NUMBER, so every configured value was rejected.  Accept the
+	 * string the grammar gives and require a whole decimal port 1..65535.
+	 */
+	if (rcf_fix_string(head->nextp, &v))
 		return -1;
+	str = rc_vmem2str(v);
+	errno = 0;
+	port = (str != NULL && *str >= '0' && *str <= '9') ?
+	    strtol(str, &ep, 10) : -1;
+	if (port < 1 || port > 65535 || errno || *ep != '\0') {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "invalid peers_kmp_port at %d in %s\n",
+		    head->lineno, head->file);
+		rc_vfree(v);
+		return -1;
+	}
+	rc_vfree(v);
+	dst->peers_kmp_port = (int)port;
 
 	return 0;
 }
@@ -2409,8 +2433,26 @@ rcf_fix_script(struct cf_list *head, void *dst0)
 			return -1;
 		if (rcf_check_cft(s->nexts, CFT_STRING))
 			return -1;
-		if (rc_strex(s->nexts->d.str, &dst->script[script]))
+		/* HERMES_HOOK_SCRIPT_PARSER HP-02: never trust the grammar alone */
+		if (script >= SCRIPT_NUM) {
+			plog(PLOG_INTERR, PLOGLOC, NULL,
+			    "script event %zu out of range at %d in %s\n",
+			    script, s->lineno, s->file);
 			return -1;
+		}
+		/*
+		 * HP-01: a repeated event keeps last-wins semantics but must
+		 * release the string it replaces.  rc_strex() publishes only
+		 * on success, so expand into a temporary first.
+		 */
+		{
+			char *str;
+
+			if (rc_strex(s->nexts->d.str, &str))
+				return -1;
+			rc_free(dst->script[script]);
+			dst->script[script] = str;
+		}
 	}
 	return 0;
 }
@@ -2591,6 +2633,7 @@ rcf_clean_selector(struct rcf_selector *n)
 	rc_vfree(n->sl_index);
 	rcf_clean_addrlist(n->src);
 	rcf_clean_addrlist(n->dst);
+	rc_vfree(n->tagged);	/* HERMES_SELECTOR_COPY_CLEANUP SCOPY-01 */
 	rcf_clean_policy(n->pl);
 	rc_free(n);
 }
@@ -2858,7 +2901,7 @@ rcf_fix_policy(rc_vchar_t *pl_index, struct rcf_policy **dst0)
 		return -1;
 	}
 	if (rcf_fix_string(head, &new->pl_index))
-		return -1;
+		goto err;	/* same leak as SA-01/IPC-01 (cfcopy_test) */
 	new->install = RCT_BOOL_ON;
 	new->initial_child_ke = RCT_ICKE_OFF;
 	for (n = head->nextp; n; n = n->nexts)
@@ -3065,7 +3108,7 @@ rcf_fix_ipsec(rc_vchar_t *ips_index, struct rcf_ipsec **dst0)
 		return -1;
 	}
 	if (rcf_fix_string(head, &new->ips_index))
-		return -1;
+		goto err;	/* HERMES_IPSEC_PROPOSAL_CONSTRUCTION IPC-01 */
 	for (n = head->nextp; n; n = n->nexts)
 		RCF_CALL_TDF(n, new);
 	for (p = *dst0; p && p->next; p = p->next)
@@ -3211,12 +3254,14 @@ rcf_fix_sa_index(struct cf_list *head, void *dst0)
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			    "unknown sa_protocol %d at %d in %s\n",
 			    sa_tmp->sa_protocol, n->lineno, n->file);
+			rcf_clean_sa(sa_tmp);	/* IPC-02 */
 			return -1;
 		}
 		if (*sa_dst) {
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			    "multiple %d defined at %d in %s\n",
 			    sa_tmp->sa_protocol, n->lineno, n->file);
+			rcf_clean_sa(sa_tmp);	/* IPC-02 */
 			return -1;
 		}
 		*sa_dst = sa_tmp;
@@ -3245,7 +3290,7 @@ rcf_fix_sa(rc_vchar_t *sa_index, struct rcf_sa **dst0)
 		goto err;
 	}
 	if (rcf_fix_string(head, &new->sa_index))
-		return -1;
+		goto err;	/* HERMES_SA_CONFIG_LIFECYCLE SA-01 */
 	for (n = head->nextp; n; n = n->nexts)
 		RCF_CALL_TDF(n, new);
 	*dst0 = new;
@@ -4045,6 +4090,8 @@ rcf_clean_default_list(struct rcf_default *head)
 static void
 rcf_clean_kmp(struct rcf_kmp *n)
 {
+	int i;
+
 	if (!n)
 		return;
 	rcf_clean_log(n->plog);
@@ -4075,6 +4122,18 @@ rcf_clean_kmp(struct rcf_kmp *n)
 	rc_vfree(n->session_resume_ticket_key);
 	rc_vfree(n->dns_domain);
 	rc_vfree(n->dnssec_ta);
+	/*
+	 * HERMES_KMP_HOOK_SCRIPT_OWNERSHIP HS-02 + copy-audit 2026-11-28:
+	 * these owned members were never released (every remote copy and
+	 * every config reload leaked them).
+	 */
+	rcf_clean_addrlist(n->cfg_dns);
+	rcf_clean_addrlist(n->cfg_dhcp);
+	rcf_clean_addrlist(n->cfg_nbns);
+	rcf_clean_addrlist(n->cfg_mip6prefix);
+	rc_vfree(n->application_version);
+	for (i = 0; i < SCRIPT_NUM; ++i)
+		rc_free(n->script[i]);
 	rc_free(n);
 }
 
@@ -4191,9 +4250,21 @@ rcf_deepcopy_kmp(struct rcf_kmp *src)
 	new->dpd_interval = src->dpd_interval;
 	new->dpd_retry = src->dpd_retry;
 	new->dpd_maxfails = src->dpd_maxfails;
-	for (i = 0; i < SCRIPT_NUM; ++i)
-		new->script[i] = (src->script[i] ? rc_strdup(src->script[i]) :
-				  NULL);
+	/*
+	 * copy-audit 2026-11-28 (HERMES_IKE_MOBILITY Q3, POLICY_COPY_ROLLBACK
+	 * PC-01): these configured members were silently dropped by every
+	 * rcf_get_remote*() copy, so consumers saw the defaults instead.
+	 */
+	new->peers_kmp_port = src->peers_kmp_port;
+	new->mobility_role = src->mobility_role;
+	DEEPCOPY_ADDRLIST(src->cfg_mip6prefix, new->cfg_mip6prefix);
+	/* HS-01: a failed hook copy must fail the copy, not drop the hook */
+	for (i = 0; i < SCRIPT_NUM; ++i) {
+		if (src->script[i] == NULL)
+			continue;
+		if ((new->script[i] = rc_strdup(src->script[i])) == NULL)
+			goto err;
+	}
 
 	return new;
 }
@@ -4286,6 +4357,7 @@ rcf_fix_addrlist(struct cf_list *head, struct rc_addrlist **dst,
 				plog(PLOG_INTERR, PLOGLOC, NULL,
 				    "addrlist returned multiple entries "
 				    "at %d in %s\n", n->lineno, n->file);
+				rcs_free_addrlist(al);	/* was leaked */
 				goto err;
 			}
 			new = al;
@@ -4302,9 +4374,11 @@ rcf_fix_addrlist(struct cf_list *head, struct rc_addrlist **dst,
 				    "at %d in %s\n", n->lineno, n->file);
 				goto err;
 			}
+			/* typed before the payload so the err path's
+			 * rcf_clean_addrlist() frees this node (DC-02) */
+			new->type = RCT_ADDR_FILE;
 			if (rcf_fix_string(n->nextp, &new->a.vstr))
 				goto err;
-			new->type = RCT_ADDR_FILE;
 		} else {
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			    "unexpected cftype %s at %d in %s\n",
@@ -4313,6 +4387,14 @@ rcf_fix_addrlist(struct cf_list *head, struct rc_addrlist **dst,
 		}
 		*lastap = new;
 		lastap = &new->next;
+		/*
+		 * Review pass 2026-11-28 (found by cfcopy_test): "new" is now
+		 * owned by new_head.  Leaving it set made any error on a LATER
+		 * element (bad port, unresolvable name, multi-entry name, OOM)
+		 * free(new) and then free it again via new_head: a double free
+		 * reachable from an ordinary config typo on reload.
+		 */
+		new = 0;
 	}
 	*dst = new_head;
 
@@ -4320,7 +4402,7 @@ rcf_fix_addrlist(struct cf_list *head, struct rc_addrlist **dst,
 
     err:
 	if (new)
-		free(new);
+		rcf_clean_addrlist(new);	/* unlinked node + payload */
 	rcf_clean_addrlist(new_head);
 
 	return -1;
@@ -4335,44 +4417,56 @@ rcf_clean_addrlist(struct rc_addrlist *head)
 static struct rc_addrlist *
 rcf_deepcopy_addrlist(struct rc_addrlist *src)
 {
-	struct rc_addrlist *new_head = 0, *new = 0, *p, *n;
+	struct rc_addrlist *new_head = 0, *new = 0, **tailp, *n;
 
+	/*
+	 * HERMES_CONFIG_ADDRLIST_COPY DC-01..03: append through a tail
+	 * pointer (linear, not a rescan per node), and on any failure
+	 * release both the unlinked node and the completed prefix.
+	 */
+	tailp = &new_head;
 	for (n = src; n; n = n->next) {
-		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
-    err:
-			plog(PLOG_INTERR, PLOGLOC, NULL, "no memory \n");
-			rcf_clean_addrlist(new);
-			return 0;
-		}
+		if ((new = rc_calloc(1, sizeof(*new))) == NULL)
+			goto nomem;
 		new->type = n->type;
 		new->port = n->port;
 		new->prefixlen = n->prefixlen;
 		switch (n->type) {
 		case RCT_ADDR_INET:
 			if ((new->a.ipaddr = rcs_sadup(n->a.ipaddr)) == 0)
-				goto err;
+				goto nomem;
 			break;
 		case RCT_ADDR_FQDN:
 		case RCT_ADDR_MACRO:
 		case RCT_ADDR_FILE:
 			if ((new->a.vstr = rc_vdup(n->a.vstr)) == 0)
-				goto err;
+				goto nomem;
 			break;
 		default:
 			plog(PLOG_INTERR, PLOGLOC, NULL,
 			    "error unknown address type %s in a addrlist\n",
 			    rct2str(n->type));
-			rcf_clean_addrlist(new);
-			return 0;
+			/*
+			 * DC-02: rcs_free_addrlist() returns early for an
+			 * unknown type without freeing the node; this node
+			 * has no payload yet, so release it directly.
+			 */
+			rc_free(new);
+			new = 0;
+			goto fail;
 		}
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
+		*tailp = new;
+		tailp = &new->next;
+		new = 0;
 	}
 	return new_head;
+
+    nomem:
+	plog(PLOG_INTERR, PLOGLOC, NULL, "no memory \n");
+	rcf_clean_addrlist(new);
+    fail:
+	rcf_clean_addrlist(new_head);
+	return 0;
 }
 
 static int
@@ -4438,27 +4532,28 @@ rcf_clean_idlist(struct rc_idlist *head)
 static struct rc_idlist *
 rcf_deepcopy_idlist(struct rc_idlist *src)
 {
-	struct rc_idlist *new_head = 0, *new = 0, *p, *n;
+	struct rc_idlist *new_head = 0, *new = 0, **tailp, *n;
 
+	/* HERMES_CONFIG_IDENTITY_COPY ID-01/02: see rcf_deepcopy_addrlist */
+	tailp = &new_head;
 	for (n = src; n; n = n->next) {
-		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
-    err:
-			plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
-			rcf_clean_idlist(new);
-			return 0;
-		}
+		if ((new = rc_calloc(1, sizeof(*new))) == NULL)
+			goto err;
 		new->idtype = n->idtype;
 		new->idqual = n->idqual;
 		if ((new->id = rc_vdup(n->id)) == 0)
 			goto err;
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
+		*tailp = new;
+		tailp = &new->next;
+		new = 0;
 	}
 	return new_head;
+
+    err:
+	plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
+	rcf_clean_idlist(new);
+	rcf_clean_idlist(new_head);
+	return 0;
 }
 
 static int
@@ -4489,7 +4584,7 @@ rcf_fix_alglist(struct cf_list *head, struct rc_alglist **dst)
 		m = n->nextp;
 		if (m) {
 			if (rcf_fix_number(m, &new->keylen))
-				return -1;
+				goto err;	/* was return -1: leaked new + prefix */
 			m = m->nextp;
 			if (m) {
 				if (rcf_fix_string(m, &new->key))
@@ -4521,26 +4616,27 @@ rcf_fix_alglist(struct cf_list *head, struct rc_alglist **dst)
 static struct rc_alglist *
 rcf_deepcopy_alglist(struct rc_alglist *src)
 {
-	struct rc_alglist *new_head = 0, *new = 0, *p, *n;
+	struct rc_alglist *new_head = 0, *new = 0, **tailp, *n;
 
+	/* HERMES_CONFIG_ALGORITHM_COPY AL-01/03: see rcf_deepcopy_addrlist */
+	tailp = &new_head;
 	for (n = src; n; n = n->next) {
-		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
-    err:
-			plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
-			rcf_clean_alglist(new);
-			return 0;
-		}
+		if ((new = rc_calloc(1, sizeof(*new))) == NULL)
+			goto err;
 		new->algtype = n->algtype;
 		new->keylen = n->keylen;
 		DEEPCOPY_VDUP(n->key, new->key);
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
+		*tailp = new;
+		tailp = &new->next;
+		new = 0;
 	}
 	return new_head;
+
+    err:
+	plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
+	rcf_clean_alglist(new);
+	rcf_clean_alglist(new_head);
+	return 0;
 }
 
 static void
@@ -4617,28 +4713,29 @@ rcf_clean_pklist(struct rc_pklist *head)
 static struct rc_pklist *
 rcf_deepcopy_pklist(struct rc_pklist *src)
 {
-	struct rc_pklist *new_head = 0, *new = 0, *p, *n;
+	struct rc_pklist *new_head = 0, *new = 0, **tailp, *n;
 
+	/* HERMES_CONFIG_PUBLIC_KEY_COPY PK-01/03: see rcf_deepcopy_addrlist */
+	tailp = &new_head;
 	for (n = src; n; n = n->next) {
-		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
-    err:
-			plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
-			rcf_clean_pklist(new);
-			return 0;
-		}
+		if ((new = rc_calloc(1, sizeof(*new))) == NULL)
+			goto err;
 		new->ftype = n->ftype;
 		if ((new->pubkey = rc_vdup(n->pubkey)) == 0)
 			goto err;
 		if (n->privkey && (new->privkey = rc_vdup(n->privkey)) == 0)
 			goto err;
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
+		*tailp = new;
+		tailp = &new->next;
+		new = 0;
 	}
 	return new_head;
+
+    err:
+	plog(PLOG_INTERR, PLOGLOC, NULL, "no memory\n");
+	rcf_clean_pklist(new);
+	rcf_clean_pklist(new_head);
+	return 0;
 }
 
 /*
@@ -4756,8 +4853,10 @@ rcf_check_cft(struct cf_list *n, rcf_t type)
 	}
 	if (n->type != type) {
 		plog(PLOG_INTERR, PLOGLOC, NULL,
-		    "cft %s expected but %s at %d in %s\n",
-		    rct2str(type), rct2str(n->type), n->lineno, n->file);
+		    "cft %d expected but %d at %d in %s\n",
+		    (int)type, (int)n->type, n->lineno, n->file);
+		/* (cft values are rcf_t, not rc_type: rct2str() named an
+		 * unrelated algorithm, e.g. "DES-CBC-IV64") */
 		return -1;
 	}
 	return 0;
@@ -4962,7 +5061,8 @@ rcf_get_selectorlist(struct rcf_selector **dst)
 	tailp = &new_head;
 	for (n = rcf_selector_head; n; n = n->next) {
 		if ((new = rcf_deepcopy_selector(n)) == 0) {
-			rcf_clean_selector(new_head);
+			/* SCOPY-02: release the whole completed prefix */
+			rcf_clean_selector_list(new_head);
 			return -1;
 		}
 		*tailp = new;
