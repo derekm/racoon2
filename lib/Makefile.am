@@ -270,12 +270,15 @@ strl_fallback_test_SOURCES = strl_fallback_test.c
 
 # rc_pcap_test checks the synthetic capture records lib/rc_pcap.c writes
 # (PC-01 v6 version nibble, PC-02 length guard/consistency, PC-03 stream
-# global, PC-05 snaplen) by parsing the file it produces.
+# global, PC-05 snaplen) by parsing the file it produces, plus PC-04..06:
+# libpcap reader round trip, append/replacement/format checks and
+# --wrap=fwrite write-failure reporting.
 TESTS += rc_pcap_test
 check_PROGRAMS += rc_pcap_test
 rc_pcap_test_SOURCES = rc_pcap_test.c
 rc_pcap_test_LDADD = $(rc_net_test_LDADD)
-rc_pcap_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location
+rc_pcap_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location \
+	-Wl,--wrap=fwrite
 
 # rc_type_gcm_test (HERMES_PFKEY_ALGORITHM_MAPPINGS KM-01) #includes
 # rc_type.c with every PF_KEY AES-GCM id undefined: each GCM variant maps
