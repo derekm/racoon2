@@ -5133,10 +5133,11 @@ int
 rcf_get_rvrs_selector(struct rcf_selector *sl, struct rcf_selector **rsl)
 {
 	struct rcf_selector *src = 0, *n;
-	const rc_vchar_t *rm_index1 = sl->pl->rm_index;
+	const rc_vchar_t *rm_index1;
 
-	if (!sl)
-		return -1;
+	if (!sl || !sl->pl || !rsl)
+		return -1;	/* checked before the first dereference */
+	rm_index1 = sl->pl->rm_index;
 
 	for (n = rcf_selector_head; n; n = n->next) {
 		const rc_vchar_t *rm_index2;

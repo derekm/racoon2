@@ -241,7 +241,7 @@ rc_net_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
 	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
-rc_net_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location
+rc_net_test_LDFLAGS = -Wl,--wrap=plog -Wl,--wrap=plog_location -Wl,--wrap=calloc
 
 # strl_fallback_test (HERMES_STRLCAT_FALLBACK CAT-01..03, STRLCPY_FALLBACK
 # SC-01/03) #includes lib/strlcat.c and lib/strlcpy.c under test-only names

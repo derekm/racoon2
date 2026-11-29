@@ -1104,25 +1104,68 @@ rcs_getport(const char *str)
 	return nport;
 }
 
+/*
+ * Expand an address list into numeric RCT_ADDR_INET nodes.
+ *
+ * HERMES_ADDRESS_LIST_EXPANSION contract:
+ *  AX-03 *dst is written only on success (NULL for an empty source); on
+ *        failure it keeps whatever the caller had and every node built so
+ *        far is freed.  On success the caller takes ownership of *dst; a
+ *        list previously held there is not freed here.  src is not changed.
+ *  AX-04 INET nodes are copied (sockaddr, port, prefix).  FQDN and MACRO
+ *        nodes are resolved with the node's port; a node prefix (a macro
+ *        such as "MY_IP/64" keeps it in ->prefixlen, not in the string) is
+ *        applied to each result within that result's family bound.  FILE
+ *        and unknown node types are refused (EAI_FAMILY), never resolved as
+ *        a hostname.
+ *  AX-01 the output is assembled in one pass through a tail pointer, so
+ *        the work is linear in the size of the result.
+ * Returns 0 or an EAI_* code.
+ */
 int
 rcs_extend_addrlist(struct rc_addrlist *src, struct rc_addrlist **dst)
 {
-	struct rc_addrlist *new_head = 0, *new, *p;
+	struct rc_addrlist *new_head = 0, *new, **tailp = &new_head;
 	char strport[15];
 	int error;
 
 	while (src) {
 		snprintf(strport, sizeof(strport), "%d", src->port);
-		if (src->type != RCT_ADDR_INET) {
+		switch (src->type) {
+		case RCT_ADDR_FQDN:
+		case RCT_ADDR_MACRO:
+		{
+			const char *name;
+			struct rc_addrlist *p;
+
 			/*
 			 * This function never called recursively, so
 			 * rc_vmem2str() may be ok.
 			 */
-			error = rcs_getaddrlist(rc_vmem2str(src->a.vstr),
-			    strport, RCT_ADDR_INET, &new);
+			if ((name = rc_vmem2str(src->a.vstr)) == NULL) {
+				error = EAI_MEMORY;
+				goto err;
+			}
+			new = NULL;
+			error = rcs_getaddrlist(name, strport, RCT_ADDR_INET,
+			    &new);
 			if (error)
 				goto err;
-		} else {
+			*tailp = new;
+			for (p = new; p != NULL; p = p->next) {
+				if (src->prefixlen != 0) {
+					if (!rcs_prefixlen_ok(p->a.ipaddr,
+					    src->prefixlen)) {
+						error = EAI_FAIL;
+						goto err;
+					}
+					p->prefixlen = src->prefixlen;
+				}
+				tailp = &p->next;
+			}
+			break;
+		}
+		case RCT_ADDR_INET:
 			if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
 				error = EAI_MEMORY;
 				goto err;
@@ -1135,13 +1178,13 @@ rcs_extend_addrlist(struct rc_addrlist *src, struct rc_addrlist **dst)
 				error = EAI_MEMORY;
 				goto err;
 			}
+			*tailp = new;
+			tailp = &new->next;
+			break;
+		default:
+			error = EAI_FAMILY;
+			goto err;
 		}
-		for (p = new_head; p && p->next; p = p->next)
-			;
-		if (p)
-			p->next = new;
-		else
-			new_head = new;
 		src = src->next;
 	}
 
@@ -1155,17 +1198,31 @@ rcs_extend_addrlist(struct rc_addrlist *src, struct rc_addrlist **dst)
 	return error;
 }
 
+/*
+ * HERMES_ADDRESS_LIST_EXPANSION AX-02: an IPv4/IPv6-only helper.  The copy
+ * length comes from the family (all fields, incl. IPv6 port, flowinfo and
+ * scope id, are kept); an unsupported family, or on sa_len platforms a
+ * length shorter than the family's structure, returns NULL.
+ */
 struct sockaddr *
 rcs_sadup(const struct sockaddr *src)
 {
 	struct sockaddr *dst;
 	int len;
 
-	len = SA_LEN(src);
+	if (src == NULL || (len = rcs_getsalen(src)) == 0)
+		return 0;
+#ifdef HAVE_SA_LEN
+	if (src->sa_len < len)
+		return 0;
+#endif
 	if ((dst = rc_malloc(len)) == NULL)
 		return 0;
 
 	memcpy(dst, src, len);
+#ifdef HAVE_SA_LEN
+	dst->sa_len = len;
+#endif
 
 	return dst;
 }

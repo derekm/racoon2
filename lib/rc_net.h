@@ -45,6 +45,17 @@ extern int rcs_getport (const char *);
 extern struct sockaddr *rcs_sadup (const struct sockaddr *);
 extern int rcs_getport (const char *);
 extern int rcs_getsalen (const struct sockaddr *);
+/*
+ * HERMES_ADDRESS_FORMATTING AF-02: the returned strings are BORROWED scratch
+ * storage, never to be freed or kept.  rcs_sa2str_wop() returns a slot of
+ * the long-buffer ring (overwritten in place when the ring wraps);
+ * rcs_sa2str() and rcs_addrlist2str() of FQDN/MACRO/FILE nodes return a
+ * slot of the variable-buffer ring (freed and reallocated when the ring
+ * wraps, so a retained pointer then dangles).  A result is valid until the
+ * same ring has been used rbuf_init()'s slot-count more times; copy it
+ * (strdup/rc_vnew) to keep it longer.  The rings are not locked: format
+ * from one thread only.
+ */
 extern const char *rcs_sa2str_wop (const struct sockaddr *);
 extern const char *rcs_sa2str (const struct sockaddr *);
 extern const char *rcs_addrlist2str (const struct rc_addrlist *);

@@ -12,6 +12,11 @@
  *   AM-01..04 (HERMES_ADDRESS_MATCHING) rcs_matchaddr: /32 and /128 host
  *         prefixes, zero/prefix-0 same-family wildcard, address-only scope
  *         semantics, invalid prefixes fail closed per node.
+ *   CM-05 rcs_cmpsa{,_wop}: NULL, family, port, scope and flowinfo rules;
+ *   AF-02 borrowed ring lifetimes (in-place lb reuse, vb wrap, OOM slot);
+ *   AX-01..04 rcs_extend_addrlist order/metadata, macro one-to-many with
+ *         node port and prefix, FILE/unknown refused, dst published only
+ *         on success, calloc failure at each input; rcs_sadup families.
  *
  * The invalid-mask path logs via plog() before zeroing; plog needs a live
  * logging context, so plog is wrapped (--wrap=plog) to a no-op here, which
@@ -30,6 +35,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <net/if.h>
+#include <netdb.h>
 #include "racoon.h"
 #include "rc_net.h"
 
@@ -166,6 +172,259 @@ match1(const char *sel, int plen, uint32_t sscope, const char *peer,
 	rcs_free_addrlist(l);
 	rcs_free_addrlist(p);
 	return r;
+}
+
+/* ---- calloc fault injection (AX-03, AF-02) ---- */
+extern void *__real_calloc(size_t, size_t);
+static int g_calloc_fail_at, g_ncalloc;
+void *__wrap_calloc(size_t n, size_t sz)
+{
+	if (g_calloc_fail_at && ++g_ncalloc == g_calloc_fail_at)
+		return NULL;
+	return __real_calloc(n, sz);
+}
+
+static struct sockaddr *mksa(const char *ip, int port, uint32_t scope,
+    uint32_t flow)
+{
+	static struct sockaddr_storage ss[8];
+	static int i;
+	struct sockaddr_storage *p = &ss[i++ % 8];
+
+	memset(p, 0, sizeof(*p));
+	if (strchr(ip, ':')) {
+		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)p;
+		s6->sin6_family = AF_INET6;
+#ifdef HAVE_SA_LEN
+		s6->sin6_len = sizeof(*s6);
+#endif
+		inet_pton(AF_INET6, ip, &s6->sin6_addr);
+		s6->sin6_port = htons(port);
+		s6->sin6_scope_id = scope;
+		s6->sin6_flowinfo = htonl(flow);
+	} else {
+		struct sockaddr_in *s4 = (struct sockaddr_in *)p;
+		s4->sin_family = AF_INET;
+#ifdef HAVE_SA_LEN
+		s4->sin_len = sizeof(*s4);
+#endif
+		inet_pton(AF_INET, ip, &s4->sin_addr);
+		s4->sin_port = htons(port);
+	}
+	return (struct sockaddr *)p;
+}
+
+/* CM-05: sockaddr identity rules */
+static void test_cmpsa(void)
+{
+	struct sockaddr *a, *b;
+
+	chk("CM-05 wop both NULL", rcs_cmpsa_wop(NULL, NULL), 0);
+	chk("CM-05 strict both NULL", rcs_cmpsa(NULL, NULL), 0);
+	a = mksa("192.0.2.1", 500, 0, 0);
+	chk("CM-05 wop one NULL", rcs_cmpsa_wop(a, NULL), 1);
+	chk("CM-05 wop NULL other", rcs_cmpsa_wop(NULL, a), 1);
+	chk("CM-05 strict one NULL", rcs_cmpsa(a, NULL), 1);
+	chk("CM-05 strict NULL other", rcs_cmpsa(NULL, a), 1);
+	b = mksa("::ffff:192.0.2.1", 500, 0, 0);
+	chk("CM-05 v4 vs v4-mapped v6 differ", rcs_cmpsa_wop(a, b), 1);
+	b = mksa("192.0.2.1", 4500, 0, 0);
+	chk("CM-05 same v4 other port: wop equal", rcs_cmpsa_wop(a, b), 0);
+	chk("CM-05 same v4 other port: strict differ", rcs_cmpsa(a, b), 1);
+	a = mksa("fe80::1", 500, 2, 0);
+	b = mksa("fe80::1", 500, 3, 0);
+	chk("CM-05 link-local other scope differ (wop)", rcs_cmpsa_wop(a, b), 1);
+	chk("CM-05 link-local other scope differ (strict)", rcs_cmpsa(a, b), 1);
+	b = mksa("fe80::1", 500, 2, 0);
+	chk("CM-05 link-local same scope equal", rcs_cmpsa(a, b), 0);
+	b = mksa("fe80::1", 500, 2, 0x12345);
+	chk("CM-05 flowinfo ignored (endpoint identity)", rcs_cmpsa(a, b), 0);
+}
+
+/* AF-02: borrowed ring storage lifetime */
+static void test_ring_lifetime(void)
+{
+	const char *p0, *p;
+	char keep[64];
+	int i;
+
+	/* long-buffer ring (4 slots): overwritten in place on wrap */
+	p0 = rcs_sa2str_wop(mksa("192.0.2.1", 0, 0, 0));
+	for (i = 0; i < 3; i++)
+		(void)rcs_sa2str_wop(mksa("192.0.2.2", 0, 0, 0));
+	chk("AF-02 lb result intact for slots-1 more calls", strcmp(p0, "192.0.2.1"), 0);
+	p = rcs_sa2str_wop(mksa("192.0.2.3", 0, 0, 0));
+	chk("AF-02 lb slot reused in place on wrap", p == p0 && strcmp(p0, "192.0.2.3") == 0, 1);
+
+	/* variable-buffer ring (8 slots): a copy survives the wrap */
+	p0 = rcs_sa2str(mksa("192.0.2.9", 500, 0, 0));
+	snprintf(keep, sizeof(keep), "%s", p0);
+	for (i = 0; i < 7; i++)
+		(void)rcs_sa2str(mksa("192.0.2.8", 500, 0, 0));
+	chk("AF-02 vb result intact for slots-1 more calls", strcmp(p0, "192.0.2.9[500]"), 0);
+	(void)rcs_sa2str(mksa("192.0.2.7", 500, 0, 0));	/* p0 now freed */
+	chk("AF-02 owned copy survives the wrap", strcmp(keep, "192.0.2.9[500]"), 0);
+
+	/* allocation failure on a reused vb slot: printable error, no NULL */
+	g_ncalloc = 0;
+	g_calloc_fail_at = 1;
+	p = rcs_sa2str(mksa("192.0.2.6", 500, 0, 0));
+	g_calloc_fail_at = 0;
+	chk("AF-02 vb OOM on reused slot -> error string", p && strcmp(p, "error[nomem]") == 0, 1);
+	p = rcs_sa2str(mksa("192.0.2.5", 500, 0, 0));
+	chk("AF-02 ring usable after the failed slot", strcmp(p, "192.0.2.5[500]"), 0);
+}
+
+static struct rc_addrlist *inet_node(const char *ip, int port, int plen)
+{
+	struct rc_addrlist *n = calloc(1, sizeof(*n));
+
+	n->type = RCT_ADDR_INET;
+	n->port = port;
+	n->prefixlen = plen;
+	n->a.ipaddr = rcs_sadup(mksa(ip, port, 0, 0));
+	return n;
+}
+
+static struct rc_addrlist *str_node(rc_type t, const char *str, int port, int plen)
+{
+	struct rc_addrlist *n = calloc(1, sizeof(*n));
+
+	n->type = t;
+	n->port = port;
+	n->prefixlen = plen;
+	n->a.vstr = rc_vnew(str, strlen(str));
+	return n;
+}
+
+static int count(struct rc_addrlist *l)
+{
+	int n = 0;
+	for (; l; l = l->next) n++;
+	return n;
+}
+
+/* AX-01..04 and rcs_sadup (AX-02) */
+static void test_extend(void)
+{
+	struct rc_addrlist *src, *out, *p, sentinel, *dst;
+	struct sockaddr *d;
+	struct sockaddr_in6 *s6;
+	int i, ok, r, fails_before;
+
+	/* one-to-one order, ports, prefixes, independent copies */
+	src = inet_node("192.0.2.1", 500, 32);
+	src->next = inet_node("2001:db8::1", 4500, 64);
+	src->next->next = inet_node("192.0.2.1", 500, 32);	/* duplicate kept */
+	out = NULL;
+	r = rcs_extend_addrlist(src, &out);
+	ok = r == 0 && count(out) == 3 &&
+	    rcs_cmpsa(out->a.ipaddr, src->a.ipaddr) == 0 && out->prefixlen == 32 &&
+	    out->port == 500 && out->a.ipaddr != src->a.ipaddr &&
+	    rcs_cmpsa(out->next->a.ipaddr, src->next->a.ipaddr) == 0 &&
+	    out->next->prefixlen == 64 && out->next->port == 4500 &&
+	    rcs_cmpsa(out->next->next->a.ipaddr, src->a.ipaddr) == 0;
+	chk("AX-01 one-to-one: order, duplicates, metadata, owned copies", ok, 1);
+	rcs_free_addrlist(out);
+
+	/* one-to-many: IP_ANY between two numerics, node prefix carried */
+	src->next->next->next = str_node(RCT_ADDR_MACRO, "IP_ANY", 500, 0);
+	rcs_free_addrlist(src->next->next->next->next);
+	out = NULL;
+	r = rcs_extend_addrlist(src, &out);
+	ok = r == 0 && count(out) >= 4 && out->next->next->next->type == RCT_ADDR_INET;
+	for (p = out, i = 0; p; p = p->next, i++)
+		if (i >= 3 && *rcs_getsaport(p->a.ipaddr) != htons(500))
+			ok = 0;
+	chk("AX-04 macro expands in place with the node port", ok, 1);
+	rcs_free_addrlist(out);
+	{
+		struct rc_addrlist *m = str_node(RCT_ADDR_MACRO, "IP_ANY", 0, 8);
+		out = NULL;
+		r = rcs_extend_addrlist(m, &out);
+		ok = r == 0 && out != NULL;
+		for (p = out; p; p = p->next)
+			if (p->prefixlen != 8) ok = 0;
+		chk("AX-04 macro node prefix applied to each result", ok, 1);
+		rcs_free_addrlist(out);
+		m->prefixlen = 64;	/* > 32 for the IPv4 result */
+		out = &sentinel;
+		chk("AX-04 macro prefix beyond a result family refused",
+		    rcs_extend_addrlist(m, &out) != 0 && out == &sentinel, 1);
+		rcs_free_addrlist(m);
+	}
+
+	/* FILE and unknown types refused; dst untouched */
+	{
+		struct rc_addrlist *f = str_node(RCT_ADDR_FILE, "localhost", 0, 0);
+		out = &sentinel;
+		chk("AX-04 FILE node refused (EAI_FAMILY), dst untouched",
+		    rcs_extend_addrlist(f, &out) == EAI_FAMILY && out == &sentinel, 1);
+		f->type = (rc_type)0x7777;
+		chk("AX-04 unknown node type refused",
+		    rcs_extend_addrlist(f, &out) == EAI_FAMILY && out == &sentinel, 1);
+		f->type = RCT_ADDR_FILE;
+		rcs_free_addrlist(f);
+	}
+
+	/* AX-03: empty source publishes NULL over a prepopulated dst */
+	dst = &sentinel;
+	chk("AX-03 empty source -> 0, dst = NULL", rcs_extend_addrlist(NULL, &dst) == 0 && dst == NULL, 1);
+
+	/* AX-03: allocation failure at first, middle, last input */
+	rcs_free_addrlist(src->next->next->next);
+	src->next->next->next = NULL;
+	fails_before = fails;
+	for (i = 1; i <= 3; i++) {
+		char name[64];
+		/* each INET input costs one calloc (node); rcs_sadup mallocs */
+		g_ncalloc = 0;
+		g_calloc_fail_at = i;
+		out = &sentinel;
+		r = rcs_extend_addrlist(src, &out);
+		g_calloc_fail_at = 0;
+		snprintf(name, sizeof(name), "AX-03 calloc fails at input %d", i);
+		chk(name, r == EAI_MEMORY && out == &sentinel, 1);
+	}
+	chk("AX-03 source unchanged after failures", count(src) == 3 &&
+	    rcs_cmpsa(src->a.ipaddr, mksa("192.0.2.1", 500, 0, 0)) == 0, 1);
+	(void)fails_before;	/* leaks of partial output are caught by LSan */
+	rcs_free_addrlist(src);
+
+	/* AX-02: rcs_sadup */
+	d = rcs_sadup(mksa("fe80::5", 4500, 7, 0xabcde));
+	s6 = (struct sockaddr_in6 *)d;
+	chk("AX-02 v6 copy keeps port, scope, flowinfo",
+	    d && s6->sin6_port == htons(4500) && s6->sin6_scope_id == 7 &&
+	    s6->sin6_flowinfo == htonl(0xabcde), 1);
+	free(d);
+	{
+		struct sockaddr_storage ss;
+		memset(&ss, 0, sizeof(ss));
+		ss.ss_family = AF_UNIX;
+#ifdef HAVE_SA_LEN
+		ss.ss_len = sizeof(ss);
+#endif
+		chk("AX-02 unsupported family -> NULL", rcs_sadup((struct sockaddr *)&ss) == NULL, 1);
+		chk("AX-02 NULL -> NULL", rcs_sadup(NULL) == NULL, 1);
+#ifdef HAVE_SA_LEN
+		{
+			struct sockaddr *v4 = mksa("192.0.2.1", 1, 0, 0);
+			v4->sa_len = 4;
+			chk("AX-02 short sa_len -> NULL", rcs_sadup(v4) == NULL, 1);
+		}
+#endif
+	}
+}
+
+/* cfsetup rcf_get_rvrs_selector: argument checks before dereference */
+static void test_rvrs_args(void)
+{
+	struct rcf_selector sl, *out = NULL;
+
+	memset(&sl, 0, sizeof(sl));
+	chk("rvrs NULL selector -> -1", rcf_get_rvrs_selector(NULL, &out), -1);
+	chk("rvrs selector without policy -> -1", rcf_get_rvrs_selector(&sl, &out), -1);
 }
 
 int
@@ -459,6 +718,15 @@ main(void)
 		rcs_free_addrlist(p);
 		rcs_free_addrlist(l);
 	}
+
+	if (rbuf_init(8, 80, 4, 160, 8) != 0) {
+		printf("rbuf_init failed\n");
+		return 1;
+	}
+	test_cmpsa();
+	test_ring_lifetime();
+	test_extend();
+	test_rvrs_args();
 
 	printf("RC_NET_TEST_FAILS=%d\n", fails);
 	return fails ? 1 : 0;
