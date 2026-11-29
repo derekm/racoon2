@@ -3503,16 +3503,30 @@ static int
 rcf_fix_spi(struct cf_list *head, void *dst0)
 {
 	struct rcf_sa *dst = (struct rcf_sa *)dst0;
-	int spi;
+	uint32_t spi;
 
 	if (rcf_check_cfd(head, CFD_SPI))
 		return -1;
-	if (rcf_fix_number(head->nextp, &spi))
-		return -1;
 	/*
-	 * XXX The size of manual SPIs are restricted to 15 bits
-	 * on 16-bit int systems (because rcf_fix_number's 3rd arg is int).
+	 * HERMES_SPI_CONFIG Q2/Q3: an SPI is a full 32-bit value
+	 * (RFC 4303 s2.1), so parse it as uint32_t: 0x80000000..0xffffffff
+	 * used to be refused by the int conversion, and the field is
+	 * uint32_t.  Negative / >32-bit values are refused.  The value is
+	 * stored in host order and has no consumer (static_ipsec is not
+	 * implemented); 0 and the IANA-reserved 1..255 are only warned
+	 * about so existing configs keep loading.
 	 */
+	if (rcf_fix_u32(head->nextp, &spi)) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "spi must be 0..4294967295 at %d in %s\n",
+		    head->lineno, head->file);
+		return -1;
+	}
+	if (spi < 256)
+		plog(PLOG_INTWARN, PLOGLOC, NULL,
+		    "spi %u at %d in %s is reserved (RFC 4303 2.1); "
+		    "the spi directive is not used by any key manager\n",
+		    (unsigned)spi, head->lineno, head->file);
 	dst->spi = spi;
 
 	return 0;

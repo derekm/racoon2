@@ -636,6 +636,51 @@ static void test_numbers(void)
 	{ char b[300]; snprintf(b, sizeof(b), "%s/num.conf", g_dir); unlink(b); }
 }
 
+/* HERMES_SPI_CONFIG Q2/Q3: the sa "spi" directive is a full uint32_t,
+ * copied through rcf_get_selector (Q4 copy line) */
+static void test_spi(void)
+{
+	static const struct { const char *in; int ok; uint32_t val; } sc[] = {
+		{ "256", 1, 256 }, { "0x7fffffff", 1, 0x7fffffffU },
+		{ "2147483648", 1, 0x80000000U }, { "0xffffffff", 1, 0xffffffffU },
+		{ "4294967295", 1, 0xffffffffU },
+		{ "1", 1, 1 },			/* reserved: warned, still loads */
+		{ "4294967296", 0, 0 }, { "99999999999999999999", 0, 0 },
+		{ "-1", 0, 0 },
+	};
+	static const char *fmt =
+	"remote s_rm { acceptable_kmp { ikev2; }; ikev2 { passive on; }; };\n"
+	"selector s_sel { direction outbound; src \"10.0.0.0/24\";\n"
+	"	dst \"10.0.1.0/24\"; policy_index s_pol; };\n"
+	"policy s_pol { action auto_ipsec; remote_index s_rm;\n"
+	"	ipsec_mode transport; ipsec_index { s_ips; }; ipsec_level require; };\n"
+	"ipsec s_ips { sa_index s_esp; };\n"
+	"sa s_esp { sa_protocol esp; esp_enc_alg { aes128_cbc; };\n"
+	"	esp_auth_alg { hmac_sha2_256; }; spi %s; };\n";
+	char body[1024], what[96];
+	unsigned i;
+	long before = live_now();
+
+	for (i = 0; i < sizeof(sc) / sizeof(sc[0]); i++) {
+		struct rcf_selector *sl = NULL;
+		int r, ok;
+
+		snprintf(body, sizeof(body), fmt, sc[i].in);
+		r = rcf_read(write_conf("spi.conf", body), 0);
+		ok = r == 0 && rcf_get_selector("s_sel", &sl) == 0 && sl &&
+		    sl->pl && sl->pl->ips && sl->pl->ips->sa_esp &&
+		    sl->pl->ips->sa_esp->spi == sc[i].val;
+		if (sl)
+			rcf_free_selector(sl);
+		rcf_clean();
+		snprintf(what, sizeof(what), "SPI: \"%s\" %s", sc[i].in,
+		    sc[i].ok ? "exact value" : "rejected");
+		CHECK(sc[i].ok ? ok : r != 0, what);
+	}
+	CHECK(live_now() == before, "SPI: rejection leaks nothing");
+	{ char b[300]; snprintf(b, sizeof(b), "%s/spi.conf", g_dir); unlink(b); }
+}
+
 /* LOOK-02: duplicate names: first definition wins, later ones warned */
 static void test_duplicates(void)
 {
@@ -768,6 +813,7 @@ main(int argc, char **argv)
 	test_bad_second_element();
 	test_proto();
 	test_numbers();
+	test_spi();
 	test_duplicates();
 	test_ulp();
 	if (getenv("CFCOPY_READ_N")) {	/* debug: one injected read, then LSan */
