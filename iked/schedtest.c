@@ -101,6 +101,163 @@ tick(time_t dwall, time_t dmono)
 	fake_mono += dmono;
 }
 
+/* ---- SCH-02 / SCH-04 contract ---- */
+static char order[64];
+static int norder;
+static struct sched *victim, *selfh;
+static int rearm_count;
+
+static void
+rec(void *p)
+{
+	if (norder < (int)sizeof(order) - 1)
+		order[norder++] = *(const char *)p;
+}
+
+static void
+kill_victim(void *p)
+{
+	rec(p);
+	SCHED_KILL(victim);
+}
+
+static void
+kill_self(void *p)
+{
+	rec(p);
+	sched_kill(selfh);	/* already dead: must be harmless */
+	SCHED_INIT(selfh);
+}
+
+static void
+rearm0(void *p)
+{
+	(void)p;
+	rearm_count++;
+	(void)sched_new(0, rearm0, NULL);
+}
+
+static void
+nested(void *p)
+{
+	struct timeval *t;
+
+	rec(p);
+	t = scheduler();	/* must be refused, run nothing */
+	ck(t != NULL && t->tv_sec == 0, "SCH-02: nested scheduler() refused "
+	   "with a zero timeout");
+}
+
+static void
+slow(void *p)
+{
+	rec(p);
+	tick(5, 5);		/* this callback "takes" 5 s */
+}
+
+static void
+add_due(void *p)
+{
+	rec(p);
+	(void)sched_new(0, rec, (void *)"N");
+}
+
+static void
+test_contract(void)
+{
+	struct timeval *tv;
+
+	/* equal deadlines: creation order; earlier deadline first */
+	sched_init();
+	norder = 0;
+	(void)sched_new(3, rec, (void *)"b");
+	(void)sched_new(3, rec, (void *)"c");
+	(void)sched_new(1, rec, (void *)"a");
+	(void)sched_new(3, rec, (void *)"d");
+	tick(3, 3);
+	tv = scheduler();
+	order[norder] = 0;
+	ck(strcmp(order, "abcd") == 0, "SCH-04: deadline then creation order");
+	ck(tv == NULL, "SCH-04: empty queue -> NULL timeout");
+
+	/* a callback kills a later due timer: it never runs, record reaped */
+	sched_init();
+	norder = 0;
+	(void)sched_new(1, kill_victim, (void *)"k");
+	victim = sched_new(1, rec, (void *)"v");
+	tick(1, 1);
+	tv = scheduler();
+	order[norder] = 0;
+	ck(strcmp(order, "k") == 0 && victim == NULL,
+	   "SCH-02: timer killed by an earlier callback does not run");
+	ck(tv == NULL, "SCH-02: killed record reaped in the same pass");
+
+	/* a callback kills itself and clears its handle */
+	sched_init();
+	norder = 0;
+	selfh = sched_new(0, kill_self, (void *)"s");
+	(void)scheduler();
+	ck(norder == 1 && selfh == NULL, "SCH-02: self-kill in callback safe");
+	sched_kill(NULL);
+	ck(1, "SCH-02: sched_kill(NULL) is a no-op");
+
+	/* tick-0 self re-arm: one run per pass, next pass gets timeout 0 */
+	sched_init();
+	rearm_count = 0;
+	(void)sched_new(0, rearm0, NULL);
+	tv = scheduler();
+	ck(rearm_count == 1, "SCH-02: in-pass timer not run in the same pass");
+	ck(tv != NULL && tv->tv_sec == 0, "SCH-02: ... but timeout is 0");
+	(void)scheduler();
+	ck(rearm_count == 2, "SCH-02: and it runs on the next call");
+	sched_scrub_param(NULL);	/* owner teardown: kill by param */
+	ck(scheduler() == NULL && rearm_count == 2,
+	   "SCH-02: sched_scrub_param teardown kills and reaps the re-armer");
+
+	/* timer added due in a callback runs next call, exactly once */
+	sched_init();
+	norder = 0;
+	(void)sched_new(0, add_due, (void *)"A");
+	(void)scheduler();
+	(void)scheduler();
+	(void)scheduler();
+	order[norder] = 0;
+	ck(strcmp(order, "AN") == 0, "SCH-04: inserted timer runs once, later");
+
+	/* nested scheduler() refused; outer pass completes */
+	sched_init();
+	norder = 0;
+	(void)sched_new(0, nested, (void *)"x");
+	(void)sched_new(0, rec, (void *)"y");
+	(void)scheduler();
+	order[norder] = 0;
+	ck(strcmp(order, "xy") == 0, "SCH-02: outer pass runs every due timer "
+	   "once despite the nested call");
+
+	/* slow callback: timers that fall due meanwhile wait one call,
+	 * and the fresh-clock timeout is 0 */
+	sched_init();
+	norder = 0;
+	(void)sched_new(1, slow, (void *)"S");
+	(void)sched_new(4, rec, (void *)"L");
+	tick(1, 1);
+	tv = scheduler();
+	order[norder] = 0;
+	ck(strcmp(order, "S") == 0, "SCH-04: due judged at pass start");
+	ck(tv != NULL && tv->tv_sec == 0, "SCH-04: overdue -> timeout 0");
+	(void)scheduler();
+	order[norder] = 0;
+	ck(strcmp(order, "SL") == 0, "SCH-04: overdue timer runs next call");
+
+	/* killed head does not set the timeout */
+	sched_init();
+	victim = sched_new(1, rec, (void *)"q");
+	(void)sched_new(7, rec, (void *)"r");
+	SCHED_KILL(victim);
+	tv = scheduler();
+	ck(tv != NULL && tv->tv_sec == 7, "SCH-02: timeout from earliest live");
+}
+
 int
 main(void)
 {
@@ -159,6 +316,9 @@ main(void)
 	tick(1, 0);
 	(void)scheduler();
 	ck(fired == 1, "4: fallback: fires after 5 s of wall time");
+
+	mono_broken = 0;
+	test_contract();
 
 	printf("schedtest: %s\n", fails ? "FAILED" : "OK");
 	return fails ? 1 : 0;

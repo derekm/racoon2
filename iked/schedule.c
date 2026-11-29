@@ -92,12 +92,47 @@ static time_t current_time (void);
  * OUT:
  *	time to block until next event.
  *	if no entry, NULL returned.
+ *
+ * Contract (HERMES_SCHEDULER_SOURCE_NOTES SCH-02/SCH-04):
+ *  - A record is freed by the scheduler only: right after its callback
+ *    returns, or when a pass reaches it dead.  The handle sched_new()
+ *    returned stays valid until then, so sched_kill() on a live handle
+ *    is always safe; after the callback has run the owner must forget
+ *    the handle (SCHED_INIT in the callback, or SCHED_KILL beforehand).
+ *  - A callback may sched_kill() itself or any other timer and may
+ *    sched_new() timers.  Timers created while a pass runs are never run
+ *    in that pass (even with tick 0); they run on the next scheduler()
+ *    call, and the returned timeout is 0 if one is already due.  This
+ *    keeps a self-rearming tick-0 timer from spinning inside one pass.
+ *  - scheduler() must not be called from a callback; a nested call is
+ *    refused (logged) and returns a zero timeout without running anything.
+ *  - Due timers run in deadline order; equal deadlines run in creation
+ *    order (sched_add inserts after equal deadlines).  "Due" is judged
+ *    against one clock reading taken at the start of the pass, so timers
+ *    that fall due while slow callbacks run wait for the next call, which
+ *    the returned (fresh-clock) timeout of 0 makes immediate.  The pass
+ *    visits every record (dead ones are reaped wherever they are); timer
+ *    counts are small (per SA / per peer), so no early break is taken.
  */
+static long sched_next_id = 1;
+static int sched_running;
+
 struct timeval *
 scheduler(void)
 {
 	time_t now, delta;
 	struct sched *p, *next = NULL;
+	long pass_id;
+
+	if (sched_running) {
+		plog(PLOG_INTERR, PLOGLOC, NULL,
+		    "scheduler() called from a timer callback; ignored\n");
+		timeout.tv_sec = 0;
+		timeout.tv_usec = 0;
+		return &timeout;
+	}
+	sched_running = 1;
+	pass_id = sched_next_id;	/* ids >= this were created in-pass */
 
 	now = current_time();
 
@@ -106,8 +141,9 @@ scheduler(void)
 		if (p->dead)
 			goto next_schedule;
 
-		/* if the time hasn't come, proceed to the next entry */
-		if (now < p->xtime) {
+		/* if the time hasn't come, or the timer was created during
+		 * this pass, proceed to the next entry */
+		if (now < p->xtime || p->id >= pass_id) {
 			next = TAILQ_NEXT(p, chain);
 			continue;
 		}
@@ -122,8 +158,11 @@ scheduler(void)
 		TAILQ_REMOVE(&sctree, p, chain);
 		racoon_free(p);
 	}
+	sched_running = 0;
 
-	p = TAILQ_FIRST(&sctree);
+	/* the earliest live record decides the timeout */
+	for (p = TAILQ_FIRST(&sctree); p && p->dead; p = TAILQ_NEXT(p, chain))
+		;
 	if (p == NULL)
 		return NULL;
 
@@ -142,7 +181,6 @@ scheduler(void)
 struct sched *
 sched_new(time_t tick, void (*func) (void *), void *param)
 {
-	static long id = 1;
 	struct sched *new;
 
 	new = (struct sched *)racoon_malloc(sizeof(*new));
@@ -153,7 +191,7 @@ sched_new(time_t tick, void (*func) (void *), void *param)
 	new->func = func;
 	new->param = param;
 
-	new->id = id++;
+	new->id = sched_next_id++;
 	time(&new->created);
 	new->tick = tick;
 
@@ -248,6 +286,8 @@ current_time(void)
 void
 sched_kill(struct sched *sc)
 {
+	if (sc == NULL)		/* SCH-02: killing a cleared handle is a no-op */
+		return;
 	sc->dead = 1;
 
 	return;
@@ -335,81 +375,8 @@ sched_init(void)
 	return;
 }
 
-#ifdef STEST
-#include <sys/types.h>
-#include <sys/time.h>
-#include <unistd.h>
-#include <err.h>
-
-void
-test(tick)
-	int *tick;
-{
-	printf("execute %d\n", *tick);
-	racoon_free(tick);
-}
-
-void
-getstdin()
-{
-	int *tick;
-	char buf[16];
-
-	read(0, buf, sizeof(buf));
-	if (buf[0] == 'd') {
-		struct scheddump *scbuf, *p;
-		int len;
-		sched_dump((caddr_t *)&scbuf, &len);
-		if (buf == NULL)
-			return;
-		for (p = scbuf; len; p++) {
-			printf("xtime=%ld\n", p->xtime);
-			len -= sizeof(*p);
-		}
-		racoon_free(scbuf);
-		return;
-	}
-
-	tick = (int *)racoon_malloc(sizeof(*tick));
-	*tick = atoi(buf);
-	printf("new queue tick = %d\n", *tick);
-	sched_new(*tick, test, tick);
-}
-
-int
-main()
-{
-	static fd_set mask0;
-	int nfds = 0;
-	fd_set rfds;
-	struct timeval *timeout;
-	int error;
-
-	FD_ZERO(&mask0);
-	FD_SET(0, &mask0);
-	nfds = 1;
-
-	/* initialize */
-	sched_init();
-
-	while (1) {
-		rfds = mask0;
-
-		timeout = schedular();
-
-		error = select(nfds, &rfds, (fd_set *)0, (fd_set *)0, timeout);
-		if (error < 0) {
-			switch (errno) {
-			case EINTR:
-				continue;
-			default:
-				err(1, "select");
-			}
-			/*NOTREACHED*/
-		}
-
-		if (FD_ISSET(0, &rfds))
-			getstdin();
-	}
-}
-#endif
+/*
+ * SCH-05: the old "#ifdef STEST" interactive self-test that lived here
+ * was never built (it called a nonexistent schedular()) and is removed;
+ * iked/schedtest.c (make check) is the maintained scheduler test.
+ */
