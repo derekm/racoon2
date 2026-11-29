@@ -410,8 +410,20 @@ static void test_extend(void)
 #ifdef HAVE_SA_LEN
 		{
 			struct sockaddr *v4 = mksa("192.0.2.1", 1, 0, 0);
+			struct sockaddr *d0;
+
 			v4->sa_len = 4;
 			chk("AX-02 short sa_len -> NULL", rcs_sadup(v4) == NULL, 1);
+			/* unset sa_len (0): family size copied, sa_len set */
+			v4->sa_len = 0;
+			d0 = rcs_sadup(v4);
+			chk("AX-02 sa_len 0 -> copied", d0 != NULL, 1);
+			chk("AX-02 sa_len 0 -> sa_len normalised",
+			    d0 != NULL && d0->sa_len == sizeof(struct sockaddr_in), 1);
+			chk("AX-02 sa_len 0 -> address kept", d0 != NULL &&
+			    memcmp(&((struct sockaddr_in *)d0)->sin_addr,
+			    &((struct sockaddr_in *)v4)->sin_addr, 4) == 0, 1);
+			rc_free(d0);
 		}
 #endif
 	}

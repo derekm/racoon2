@@ -1245,7 +1245,10 @@ rcs_sadup(const struct sockaddr *src)
 	if (src == NULL || (len = rcs_getsalen(src)) == 0)
 		return 0;
 #ifdef HAVE_SA_LEN
-	if (src->sa_len < len)
+	/* sa_len 0 is "not filled in" (many callers build a sockaddr_in
+	 * without sin_len, as on Linux): use the family size.  Only a set
+	 * but short length is refused. */
+	if (src->sa_len != 0 && src->sa_len < len)
 		return 0;
 #endif
 	if ((dst = rc_malloc(len)) == NULL)
