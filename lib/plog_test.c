@@ -15,9 +15,17 @@
  *          dump length is rejected before any allocation.
  *   LG-04  plog_setmode() after plog_clean(), and a second plog_clean(),
  *          do not free progname twice.
+ *   LG-05  sink failures (open, write/close via /dev/full) are reported once
+ *          per episode straight to syslog and the record falls back there
+ *          unless stdout carried it; errno survives logging; an oversized
+ *          body ends in a truncation marker and newline.
+ *   LG-06  exact per-sink record counts: syslog-only, stdout-only (setmode
+ *          twice), stdout switched off, default file, per-log + default +
+ *          stdout, and per-log == default path written once.
  *
  * malloc/free are wrapped (--wrap) for fault injection and live-block
- * accounting.  Output is disabled; nothing is written anywhere.
+ * accounting; syslog/openlog/closelog are wrapped so the host logger is
+ * never touched; files go to a private mkdtemp directory.
  */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -27,6 +35,12 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <syslog.h>
+#include <sys/stat.h>
 
 #include "racoon.h"
 
@@ -163,6 +177,198 @@ static void test_dump_oom(void)
 	CHECK(m == NULL, "LG-03: impossible dump length rejected (no wrap)");
 }
 
+/* ---- LG-05/LG-06: sink routing with isolated sinks ----
+ * syslog is wrapped (also glibc's fortified __syslog_chk) so nothing
+ * reaches the host logger; stdout is redirected to a temp file. */
+static int g_nsyslog, g_last_pri;
+static char g_last_syslog[600];
+static void record_syslog(int pri, const char *fmt, va_list ap)
+{
+	g_nsyslog++;
+	g_last_pri = pri;
+	vsnprintf(g_last_syslog, sizeof(g_last_syslog), fmt, ap);
+}
+void __wrap_syslog(int pri, const char *fmt, ...)
+{ va_list ap; va_start(ap, fmt); record_syslog(pri, fmt, ap); va_end(ap); }
+void __wrap___syslog_chk(int pri, int flag, const char *fmt, ...)
+{ va_list ap; (void)flag; va_start(ap, fmt); record_syslog(pri, fmt, ap); va_end(ap); }
+void __wrap_openlog(const char *id, int o, int f) { (void)id; (void)o; (void)f; }
+void __wrap_closelog(void) { }
+
+static char g_dir[64];
+static int count_lines(const char *path, const char *needle)
+{
+	FILE *fp = fopen(path, "r");
+	char line[2048];
+	int n = 0;
+
+	if (fp == NULL)
+		return 0;
+	while (fgets(line, sizeof(line), fp))
+		if (strstr(line, needle))
+			n++;
+	fclose(fp);
+	return n;
+}
+
+static int g_saved_stdout = -1;
+static char g_outpath[128];
+static void stdout_capture(void)
+{
+	int fd;
+
+	fflush(stdout);
+	g_saved_stdout = dup(1);
+	snprintf(g_outpath, sizeof(g_outpath), "%s/stdout", g_dir);
+	fd = open(g_outpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	dup2(fd, 1);
+	close(fd);
+}
+static void stdout_restore(void)
+{
+	fflush(stdout);
+	dup2(g_saved_stdout, 1);
+	close(g_saved_stdout);
+}
+
+static void test_sinks(void)
+{
+	char fa[128], fb[128], name[160];
+	struct rc_log lg;
+	rc_vchar_t *lf;
+	char big[3 * 1024];
+	int r, i, so, nsys;
+
+	snprintf(g_dir, sizeof(g_dir), "/tmp/plog_test.XXXXXX");
+	if (mkdtemp(g_dir) == NULL) { CHECK(0, "LG-06: mkdtemp"); return; }
+	snprintf(fa, sizeof(fa), "%s/a.log", g_dir);
+	snprintf(fb, sizeof(fb), "%s/b.log", g_dir);
+
+	plog_clean();
+	stdout_capture();
+	/* syslog only */
+	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "t", 1, 0);
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", NULL, "syslog-only\n");
+	plog(PLOG_INTERR, "L", NULL, "syslog-err\n");
+	nsys = g_nsyslog;
+	r = g_last_pri;
+	/* stdout only; called twice like iked main.c */
+	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "t", 1, 1);
+	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "t", 1, 1);
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", NULL, "stdout-only\n");
+	so = g_nsyslog;
+	/* stdout turned off again by a later setmode */
+	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "t", 1, 0);
+	plog(PLOG_INFO, "L", NULL, "after-stdout-off\n");
+	stdout_restore();
+	CHECK(nsys == 2 && r == LOG_ERR, "LG-06: syslog-only: one syslog record each, priority from tag");
+	CHECK(so == 0 && count_lines(g_outpath, "stdout-only") == 1,
+	    "LG-06: stdout-only (setmode twice): exactly one stdout record, no syslog copy");
+	CHECK(count_lines(g_outpath, "after-stdout-off") == 0 &&
+	    strstr(g_last_syslog, "after-stdout-off") != NULL,
+	    "LG-06: later setmode(stdout=0) stops stdout routing, syslog resumes");
+	CHECK(count_lines(g_outpath, "syslog-only") == 0, "LG-06: syslog-only wrote nothing to stdout");
+
+	/* explicit default file */
+	plog_setmode(RCT_LOGMODE_NORMAL, fa, "t", 1, 0);
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", NULL, "file-only\n");
+	CHECK(count_lines(fa, "file-only") == 1 && g_nsyslog == 0,
+	    "LG-06: default file: one file record, no syslog");
+
+	/* combined: per-log file + default file + stdout */
+	memset(&lg, 0, sizeof(lg));
+	lg.logmode = RCT_LOGMODE_NORMAL;
+	lf = rc_vnew(fb, strlen(fb) + 1);
+	lg.logfile = lf;
+	stdout_capture();
+	plog_setmode(RCT_LOGMODE_NORMAL, fa, "t", 1, 1);
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", &lg, "combined\n");
+	stdout_restore();
+	CHECK(count_lines(fa, "combined") == 1 && count_lines(fb, "combined") == 1 &&
+	    count_lines(g_outpath, "combined") == 1 && g_nsyslog == 0,
+	    "LG-06: combined: one record per sink (per-log, default, stdout)");
+
+	/* same path for per-log and default: written once */
+	rc_vfree(lf);
+	lf = rc_vnew(fa, strlen(fa) + 1);
+	lg.logfile = lf;
+	plog_setmode(RCT_LOGMODE_NORMAL, fa, "t", 1, 0);
+	plog(PLOG_INFO, "L", &lg, "samepath\n");
+	CHECK(count_lines(fa, "samepath") == 1, "LG-06: per-log == default path: one record");
+	rc_vfree(lf);
+
+	/* LG-05: unopenable default file -> one notice + record to syslog */
+	snprintf(name, sizeof(name), "%s/nodir/x.log", g_dir);
+	plog_setmode(RCT_LOGMODE_NORMAL, name, "t", 1, 0);
+	g_nsyslog = 0;
+	errno = EBADF;
+	plog(PLOG_INFO, "L", NULL, "lost-1\n");
+	r = errno;
+	CHECK(r == EBADF, "LG-05: errno preserved across a failing sink");
+	CHECK(g_nsyslog == 2 && strstr(g_last_syslog, "lost-1") != NULL,
+	    "LG-05: open failure: one failure notice, record delivered to syslog");
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", NULL, "lost-2\n");
+	CHECK(g_nsyslog == 1, "LG-05: notice not repeated within one failure episode");
+#ifdef __linux__
+	/* write/close failure: /dev/full */
+	plog_setmode(RCT_LOGMODE_NORMAL, "/dev/full", "t", 1, 0);
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", NULL, "full\n");
+	CHECK(g_nsyslog == 2 && strstr(g_last_syslog, "full") != NULL,
+	    "LG-05: write/close failure (/dev/full) detected and fallen back");
+#endif
+	/* stdout active: failed file record is not duplicated to syslog */
+	stdout_capture();
+	plog_setmode(RCT_LOGMODE_NORMAL, name, "t", 1, 1);
+	g_nsyslog = 0;
+	plog(PLOG_INFO, "L", NULL, "lost-3\n");
+	stdout_restore();
+	CHECK(g_nsyslog <= 1 && strstr(g_last_syslog, "lost-3") == NULL &&
+	    count_lines(g_outpath, "lost-3") == 1,
+	    "LG-05: with stdout active the record stays on stdout only");
+	/* recovery (same configuration) ends the episode */
+	{
+		char d2[128], f2[160];
+		snprintf(d2, sizeof(d2), "%s/later", g_dir);
+		snprintf(f2, sizeof(f2), "%s/x.log", d2);
+		plog_setmode(RCT_LOGMODE_NORMAL, f2, "t", 1, 0);
+		plog(PLOG_INFO, "L", NULL, "down\n");
+		mkdir(d2, 0700);
+		g_nsyslog = 0;
+		plog(PLOG_INFO, "L", NULL, "up\n");
+		CHECK(g_nsyslog == 0 && count_lines(f2, "up") == 1, "LG-05: sink recovered, record in file");
+		unlink(f2); rmdir(d2);
+		g_nsyslog = 0;
+		plog(PLOG_INFO, "L", NULL, "down-again\n");
+		CHECK(g_nsyslog == 2, "LG-05: a new failure after recovery is reported again");
+	}
+
+	/* LG-05: oversized body is marked and the line still ends */
+	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "t", 0, 0);
+	memset(big, 'q', sizeof(big) - 1);
+	big[sizeof(big) - 1] = '\0';
+	{
+		char *m = plog(PLOG_INFO, "L", NULL, "%s\n", big);
+		size_t ml = m ? strlen(m) : 0;
+		CHECK(m && ml == 1024 - 1 &&	/* PLOG_MSGLEN */
+		    strcmp(m + ml - strlen("...[truncated]\n"), "...[truncated]\n") == 0,
+		    "LG-05: truncated record ends with the marker and a newline");
+		m = plog(PLOG_INFO, "L", NULL, "short\n");
+		CHECK(m && strstr(m, "truncated") == NULL, "LG-05: complete record has no marker");
+	}
+	for (i = 0; i < 1; i++) {
+		unlink(fa); unlink(fb); unlink(g_outpath);
+	}
+	rmdir(g_dir);
+	plog_clean();
+	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "plog_test", 0, 0);
+}
+
 int
 main(void)
 {
@@ -180,6 +386,7 @@ main(void)
 	plog_setmode(RCT_LOGMODE_NORMAL, NULL, "plog_test", 0, 0);
 
 	test_threads();
+	test_sinks();
 	plog_clean();
 	rbuf_clean();
 	printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);

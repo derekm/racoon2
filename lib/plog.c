@@ -93,6 +93,8 @@ static const char *default_logfile = NULL;
 static int do_output = 0;
 static int output_stdout = 0;
 
+#define PLOG_TRUNC_MARK	"...[truncated]\n"
+
 static char *plog_getheader (int, const char *);
 static int plog_fprint (const char *, const char *, ...);
 static void plog_output (int, struct rc_log *, const char *);
@@ -166,21 +168,85 @@ plog_need_logging(int tag, struct rc_log *plg)
 	return 1;
 }
 
+/*
+ * LG-05: a file sink reports open, write and close failures (-1, errno
+ * from the failing call) so plog_output() can fall back without
+ * recursing into plog().
+ */
 static int
 plog_fprint(const char *fname, const char *fmt, ...)
 {
 	va_list ap;
 	FILE *fp;
+	int r, e;
 
 	fp = fopen(fname, "a");
 	if (fp == NULL)
 		return -1;
 	va_start(ap, fmt);
-	vfprintf(fp, fmt, ap);
+	r = vfprintf(fp, fmt, ap);
 	va_end(ap);
-	fclose(fp);
-
+	e = errno;
+	if (fclose(fp) != 0)
+		return -1;
+	if (r < 0) {
+		errno = e;
+		return -1;
+	}
 	return 0;
+}
+
+static void
+plog_syslog(int tag, const char *msg)
+{
+	int pri = LOG_NOTICE;
+	size_t i;
+
+	for (i = 0; i < ARRAYLEN(ptab); i++) {
+		if (tag == ptab[i].tag) {
+			pri = ptab[i].priority;
+			break;
+		}
+	}
+	openlog(progname ? progname : "", LOG_NDELAY, LOG_DAEMON);
+	syslog(pri, "%s", msg);
+	closelog();
+}
+
+/*
+ * LG-05: a file sink that fails is reported once per failure episode,
+ * directly to syslog (never through plog(), so no recursion), and the
+ * record itself goes to syslog unless stdout already carried it.
+ * The episode ends at the next successful write to that sink.
+ */
+static PLOG_TLS int plog_sink_failed[2];
+static PLOG_TLS unsigned plog_sink_gen;
+static unsigned plog_mode_gen;		/* bumped by plog_setmode() */
+
+static void
+plog_file_sink(int which, const char *fname, int tag, const char *ts,
+    const char *msg)
+{
+	int e;
+
+	if (plog_sink_gen != plog_mode_gen) {	/* new configuration */
+		plog_sink_gen = plog_mode_gen;
+		plog_sink_failed[0] = plog_sink_failed[1] = 0;
+	}
+	if (plog_fprint(fname, "%s %s", ts, msg) == 0) {
+		plog_sink_failed[which] = 0;
+		return;
+	}
+	e = errno;
+	if (!plog_sink_failed[which]) {
+		plog_sink_failed[which] = 1;
+		openlog(progname ? progname : "", LOG_NDELAY, LOG_DAEMON);
+		syslog(LOG_ERR, "log file %s: %s; records go to %s until it recovers",
+		    fname, strerror(e), output_stdout ? "stdout" : "syslog");
+		closelog();
+	}
+	if (!output_stdout)
+		plog_syslog(tag, msg);
 }
 
 static void
@@ -221,30 +287,23 @@ plog_output(int tag, struct rc_log *plg, const char *msg)
 		fflush(stdout);
 	}
 
-	if (plg && plg->logfile)
-		(void)plog_fprint(plg->logfile->v, "%s %s", timestamp, msg);
+	/*
+	 * LG-06: per-log and default files are independent sinks; when they
+	 * name the same path (same string) the record is written once.
+	 * Different spellings of one file are not detected.
+	 */
+	if (plg && plg->logfile &&
+	    !(default_logfile && strcmp(plg->logfile->v, default_logfile) == 0))
+		plog_file_sink(0, plg->logfile->v, tag, timestamp, msg);
 
 	/* toggle printing to either log_fname or syslog(),
 	 * but skip the syslog() fallback when stdout is the active
 	 * sink: running foreground under systemd, stdout is captured
 	 * by journald and a syslog() copy would duplicate every line */
 	if (default_logfile)
-		(void)plog_fprint(default_logfile, "%s %s", timestamp, msg);
-	else if (!output_stdout) {
-		found = 0;
-		pri = LOG_NOTICE;
-		for (i = 0; i < ARRAYLEN(ptab); i++) {
-			if (tag == ptab[i].tag) {
-				found++;
-				break;
-			}
-		}
-		if (found)
-			pri = ptab[i].priority;
-		openlog(progname, LOG_NDELAY, LOG_DAEMON);
-		syslog(pri, "%s", msg);
-		closelog();
-	}
+		plog_file_sink(1, default_logfile, tag, timestamp, msg);
+	else if (!output_stdout)
+		plog_syslog(tag, msg);
 }
 
 char *
@@ -271,16 +330,21 @@ plogv(int tag, const char *location, struct rc_log *plg,
 	size_t hlen;
 	char *buf = plog_msgbuf;	/* per-thread (LG-02) */
 	const size_t buflen = sizeof(plog_msgbuf);
+	int saved_errno = errno;	/* LG-05: callers log, then test errno */
 
 	if (!plog_need_logging(tag, plg))
 		return NULL;
 
-	if ((header = plog_getheader(tag, location)) == NULL)
+	if ((header = plog_getheader(tag, location)) == NULL) {
+		errno = saved_errno;
 		return NULL;
+	}
 	hlen = snprintf(buf, buflen, "%s", header);
 	rc_free(header);
-	if (hlen >= buflen)
+	if (hlen >= buflen) {
+		errno = saved_errno;
 		return NULL;
+	}
 #ifdef BROKEN_PRINTF
 	{
 		char *p;
@@ -291,12 +355,24 @@ plogv(int tag, const char *location, struct rc_log *plg,
 			p[1] = 'l';
 	}
 #endif
-	/* LG-05: an over-long body is truncated to the buffer, by design */
-	vsnprintf(buf + hlen, buflen - hlen, fmt, ap);
+	/*
+	 * LG-05: an over-long body is truncated to the buffer; the record
+	 * then ends in PLOG_TRUNC_MARK so it is visibly incomplete and the
+	 * line still terminates.
+	 */
+	{
+		int n = vsnprintf(buf + hlen, buflen - hlen, fmt, ap);
+
+		if (n >= 0 && (size_t)n >= buflen - hlen &&
+		    buflen - hlen > sizeof(PLOG_TRUNC_MARK))
+			memcpy(buf + buflen - sizeof(PLOG_TRUNC_MARK),
+			    PLOG_TRUNC_MARK, sizeof(PLOG_TRUNC_MARK));
+	}
 
 	if (do_output)
 		plog_output(tag, plg, buf);
 
+	errno = saved_errno;
 	return buf;
 }
 
@@ -371,8 +447,12 @@ plogdump(int tag, const char *location, struct rc_log *plg,
 		return NULL;
 	}
 
-	if (do_output)
+	if (do_output) {
+		int e = errno;	/* LG-05 */
+
 		plog_output(tag, plg, out);
+		errno = e;
+	}
 	snprintf(plog_msgbuf, sizeof(plog_msgbuf), "%s", out);
 	rc_free(out);
 
@@ -386,6 +466,7 @@ plog_setmode(int logmode, const char *logfile, const char *pname,
 	const char *p;
 
 	default_logmode = logmode;
+	plog_mode_gen++;
 
 	if (logfile)
 		default_logfile = logfile;
@@ -426,6 +507,8 @@ plog_clean(void)
 	if (progname != NULL)
 		rc_free(progname);
 	progname = NULL;
+	default_logfile = NULL;	/* borrowed; a later setmode starts clean */
+	output_stdout = 0;
 }
 
 const char *

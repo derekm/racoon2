@@ -166,7 +166,7 @@ addresspool_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
 	$(LTLIBOBJS) -lpcap -lpthread
 addresspool_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free
 
-# plog_test exercises lib/plog.c (HERMES_LOGGING LG-01..04): exact headers
+# plog_test exercises lib/plog.c (HERMES_LOGGING LG-01..06): exact headers
 # for every tag and the unknown-tag fallback (no read past ptab), header
 # release on every plogdump allocation failure, wrap-safe dump sizing,
 # setmode/clean lifecycle without double free, and four threads logging
@@ -177,7 +177,9 @@ TESTS += plog_test
 check_PROGRAMS += plog_test
 plog_test_SOURCES = plog_test.c
 plog_test_LDADD = plog.lo rbuf.lo vmbuf.lo $(LTLIBOBJS) -lpthread
-plog_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=free
+plog_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=free \
+	-Wl,--wrap=syslog -Wl,--wrap=__syslog_chk -Wl,--wrap=openlog \
+	-Wl,--wrap=closelog
 
 # spmif_lr_test drives the static spmd I/F reply reader and command writer
 # (#includes if_spmd.c) over a private socketpair: short/blank reply lines
