@@ -26,6 +26,7 @@ struct crypto_job {
 
 static int nworkers;
 static int notify[2] = { -1, -1 };
+static int finishing;		/* CW-04: crypto_workers_fini() is running */
 
 #ifdef HAVE_PTHREAD
 static int stopping;
@@ -172,13 +173,34 @@ crypto_workers_init(int nthreads)
 #endif
 }
 
+/*
+ * HERMES_CRYPTO_WORKERS_SOURCE_NOTES CW-04 shutdown contract:
+ *  - Workers leave only when stopping is set AND the queue is empty, so
+ *    the join below first runs every job already queued: each queued
+ *    job's fn runs exactly once, then its done runs exactly once here on
+ *    the calling (main) thread, so the done callback keeps sole
+ *    ownership of arg (dh.c frees its job wrapper, EAP releases its
+ *    round and SA pin) exactly as after a normal drain.  The caller
+ *    (iked_exit) calls this first, before evloop_fini/eay_cleanup, so SA
+ *    and crypto-provider state touched by done is still alive.
+ *  - Submissions while this runs (e.g. from a done callback) are refused
+ *    with -1 / ESHUTDOWN instead of running inline during teardown;
+ *    every caller treats -1 as "not submitted" and releases arg itself.
+ *  - The qhead sweep below is defensive (a pool that failed to start
+ *    every worker can still have queued jobs if all joins are skipped):
+ *    those never ran fn, so done is NOT called (it would read as success)
+ *    and only the wrapper is freed; arg stays with its owner.
+ */
 void
 crypto_workers_fini(void)
 {
 #ifdef HAVE_PTHREAD
 	int i;
 	struct crypto_job *j, *n;
+#endif
 
+	finishing = 1;
+#ifdef HAVE_PTHREAD
 	if (nworkers > 0) {
 		pthread_mutex_lock(&qlock);
 		stopping = 1;
@@ -190,11 +212,6 @@ crypto_workers_fini(void)
 	}
 	free(tids);
 	tids = NULL;
-	/*
-	 * qhead jobs never ran fn. Calling done would look like
-	 * success (oakley job rc stays 0). Drop them; iked_exit
-	 * is tearing the process down. dhead already ran fn.
-	 */
 	for (j = qhead; j; j = n) {
 		n = j->next;
 		free(j);
@@ -216,6 +233,7 @@ crypto_workers_fini(void)
 	if (notify[1] >= 0)
 		close(notify[1]);
 	notify[0] = notify[1] = -1;
+	finishing = 0;
 }
 
 int
@@ -283,6 +301,10 @@ crypto_job_submit(crypto_job_fn fn, crypto_job_fn done, void *arg)
 
 	if (fn == NULL)
 		return -1;
+	if (finishing) {	/* CW-04: no new work during teardown */
+		errno = ESHUTDOWN;
+		return -1;
+	}
 #ifndef HAVE_PTHREAD
 	fn(arg);
 	if (done)

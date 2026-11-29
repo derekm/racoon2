@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <sys/select.h>
 #include <err.h>
+#include <errno.h>
 
 #include "racoon.h"
 #include "debug.h"
@@ -47,6 +48,27 @@ barrier(void)
 #else
 	/* no-op on compilers without sync builtins */
 #endif
+}
+
+/* CW-04: shutdown fixtures */
+static int slow_ran, slow_done, resubmit_rc, resubmit_errno;
+
+static void
+slow_work(void *arg)
+{
+	(void)arg;
+	usleep(200000);
+	(void)__sync_fetch_and_add(&slow_ran, 1);
+}
+
+static void
+slow_done_cb(void *arg)
+{
+	(void)arg;
+	slow_done++;
+	errno = 0;
+	resubmit_rc = crypto_job_submit(work, done_cb, &ran);
+	resubmit_errno = errno;
 }
 
 static int
@@ -168,6 +190,44 @@ main(void)
 			}
 		}
 		crypto_workers_fini();
+	}
+
+	printf("**Test for crypto workers (shutdown, CW-04).**\n");
+	{
+		int i;
+
+		slow_ran = slow_done = 0;
+		ran = donef = 0;
+		if (crypto_workers_init(1) != 0) {
+			printf("init(1) failed\n");
+			return 1;
+		}
+		/* one running + three queued when fini starts */
+		for (i = 0; i < 4; i++)
+			if (crypto_job_submit(slow_work, slow_done_cb, NULL)) {
+				printf("shutdown submit %d failed\n", i);
+				return 1;
+			}
+		crypto_workers_fini();
+		barrier();
+		if (slow_ran != 4 || slow_done != 4) {
+			printf("shutdown: ran=%d done=%d (want 4/4)\n",
+			    slow_ran, slow_done);
+			return 1;
+		}
+		if (resubmit_rc != -1 || resubmit_errno != ESHUTDOWN ||
+		    ran != 0) {
+			printf("shutdown: submit from done during fini rc=%d "
+			    "errno=%d ran=%d\n", resubmit_rc, resubmit_errno,
+			    ran);
+			return 1;
+		}
+		/* after fini, submission works again (inline) */
+		if (crypto_job_submit(work, done_cb, &i) != 0 || ran != 1 ||
+		    donef != 1) {
+			printf("shutdown: submit after fini failed\n");
+			return 1;
+		}
 	}
 #endif
 	printf("\n===== worker tests passed =====\n\n");
