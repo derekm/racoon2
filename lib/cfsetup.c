@@ -4855,6 +4855,8 @@ rcf_fix_string(struct cf_list *n, rc_vchar_t **dst)
 		    "at %d in %s\n", n->lineno, n->file);
 		return -1;
 	}
+	rc_vfree(*dst);
+	*dst = NULL;
 	if (((*dst) = rc_str2vmem(str)) == NULL) {
 		plog(PLOG_CRITICAL, PLOGLOC, NULL,
 		    "no memory at %d in %s\n", n->lineno, n->file);
