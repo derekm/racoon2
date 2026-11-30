@@ -4741,6 +4741,12 @@ rcf_fix_pklist(struct cf_list *head, struct rc_pklist **dst, int haspriv)
 		plog(PLOG_INTERR, PLOGLOC, NULL, "null pointer was passed\n");
 		return -1;
 	}
+	if (*dst) {
+		plog(PLOG_INTWARN, PLOGLOC, NULL,
+		    "public key list already defined "
+		    "at %d in %s\n", head->lineno, head->file);
+		return -1;
+	}
 	for (n = head; n; n = n->nexts) {
 		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
 			plog(PLOG_CRITICAL, PLOGLOC, NULL,

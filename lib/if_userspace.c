@@ -82,6 +82,9 @@ static struct rcpfk_cb *cb;
 static int reply_fd = -1;
 static int dp_fd = -1;
 static int dp_required;		/* HUS-01: RACOON2_DATAPLANE_REQUIRED=1 */
+/* Set by us_post when the required consumer write succeeded. Same
+ * thread reads it in rcpfk_send_delete before the next post. */
+static int us_consumer_got;
 static int dp_failing;		/* best-effort mirror: failure episode */
 /* SPIs handed out and not yet deleted, so a random pick never repeats a
  * live one (bounded: a loopback stub, not a dataplane) */
@@ -232,10 +235,13 @@ us_pack(char *buf, size_t buflen, uint32_t type, struct rcpfk_msg *rc)
  *    the record goes to the consumer FIRST; if that send fails the
  *    operation fails with the send's errno and no loopback completion is
  *    queued, so iked never reports an SA/SPD change the consumer did not
- *    at least receive.  Delivery is still not acceptance: a consumer that
- *    rejects a record must reconcile on its side (there is no ack
- *    channel).  DELETE follows the same rule; a failed DELETE leaves the
- *    SPI reserved (rcpfk_send_delete only forgets it on success).
+ *    at least receive.  The reverse is not "nothing delivered": if that
+ *    write succeeded and the loopback write then fails, the consumer
+ *    already has the record.  The return is still -1 because the
+ *    completion was not queued.  A DELETE in that state forgets the SPI
+ *    (the consumer has the delete) and still returns -1.  Delivery is
+ *    still not acceptance: a consumer that rejects a record must
+ *    reconcile on its side (there is no ack channel).
  */
 static int
 us_post(struct rcpfk_msg *rc, uint32_t type)
@@ -243,6 +249,7 @@ us_post(struct rcpfk_msg *rc, uint32_t type)
 	char buf[US_BUFLEN];
 	int n;
 
+	us_consumer_got = 0;
 	n = us_pack(buf, sizeof(buf), type, rc);
 	if (n < 0)
 		return -1;	/* us_pack set the precise cause */
@@ -253,8 +260,17 @@ us_post(struct rcpfk_msg *rc, uint32_t type)
 		    "dataplane write (required): %s", strerror(errno));
 		return -1;
 	}
+	if (dp_required && dp_fd >= 0)
+		us_consumer_got = 1;
 	if (reply_fd >= 0 && write(reply_fd, buf, (size_t)n) != n) {
-		us_seterror(rc, errno, "loopback write: %s", strerror(errno));
+		if (us_consumer_got)
+			us_seterror(rc, errno ? errno : EIO,
+			    "loopback write after required delivery: %s "
+			    "(consumer already has the record)",
+			    strerror(errno));
+		else
+			us_seterror(rc, errno, "loopback write: %s",
+			    strerror(errno));
 		return -1;
 	}
 	if (!dp_required && dp_fd >= 0) {
@@ -513,8 +529,13 @@ rcpfk_send_add(struct rcpfk_msg *rc)
 int
 rcpfk_send_delete(struct rcpfk_msg *rc)
 {
-	if (us_post(rc, US_DELSA) < 0)
+	if (us_post(rc, US_DELSA) < 0) {
+		/* Consumer already has the DELETE. Do not keep the SPI
+		 * reserved. The -1 is the missing loopback completion. */
+		if (us_consumer_got)
+			spi_forget(ntohl(rc->spi));
 		return -1;
+	}
 	spi_forget(ntohl(rc->spi));
 	return 0;
 }

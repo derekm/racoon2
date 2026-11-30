@@ -54,6 +54,9 @@ struct spid_data {
 #ifdef HAVE_SPDUPDATE_BUG
 	struct sockaddr *src;
 	struct sockaddr *dst;
+	uint32_t prev_spid;
+	uint32_t prev_seq;
+	int seq_rewritten;	/* triplet arm replaced spid/seq; restore on unsent */
 #endif
 };
 /* spid <-> slid, caller must free *slidp */

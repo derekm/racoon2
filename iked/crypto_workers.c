@@ -183,9 +183,11 @@ crypto_workers_init(int nthreads)
  *    round and SA pin) exactly as after a normal drain.  The caller
  *    (iked_exit) calls this first, before evloop_fini/eay_cleanup, so SA
  *    and crypto-provider state touched by done is still alive.
- *  - Submissions while this runs (e.g. from a done callback) are refused
- *    with -1 / ESHUTDOWN instead of running inline during teardown;
- *    every caller treats -1 as "not submitted" and releases arg itself.
+ *  - Submissions while this runs are refused with -1 / ESHUTDOWN.
+ *    finishing is published under qlock. crypto_job_submit re-checks it
+ *    under that lock before queueing, so a caller that passed the
+ *    unlocked check cannot append after the sweep. The caller treats
+ *    -1 as "not submitted" and releases arg itself.
  *  - The qhead sweep below is defensive (a pool that failed to start
  *    every worker can still have queued jobs if all joins are skipped):
  *    those never ran fn, so done is NOT called (it would read as success)
@@ -199,15 +201,16 @@ crypto_workers_fini(void)
 	struct crypto_job *j, *n;
 #endif
 
-	finishing = 1;
 #ifdef HAVE_PTHREAD
+	pthread_mutex_lock(&qlock);
+	finishing = 1;
 	if (nworkers > 0) {
-		pthread_mutex_lock(&qlock);
 		stopping = 1;
 		pthread_cond_broadcast(&qcv);
 		pthread_mutex_unlock(&qlock);
 		for (i = 0; i < nworkers; i++)
 			(void)pthread_join(tids[i], NULL);
+		pthread_mutex_lock(&qlock);
 		nworkers = 0;
 	}
 	free(tids);
@@ -218,6 +221,7 @@ crypto_workers_fini(void)
 	}
 	qhead = NULL;
 	qtailp = &qhead;
+	pthread_mutex_unlock(&qlock);
 	for (j = dhead; j; j = n) {
 		n = j->next;
 		if (j->done)
@@ -227,13 +231,21 @@ crypto_workers_fini(void)
 	dhead = NULL;
 	dtailp = &dhead;
 	stopping = 0;
+#else
+	finishing = 1;
 #endif
 	if (notify[0] >= 0)
 		close(notify[0]);
 	if (notify[1] >= 0)
 		close(notify[1]);
 	notify[0] = notify[1] = -1;
+#ifdef HAVE_PTHREAD
+	pthread_mutex_lock(&qlock);
 	finishing = 0;
+	pthread_mutex_unlock(&qlock);
+#else
+	finishing = 0;
+#endif
 }
 
 int
@@ -312,10 +324,20 @@ crypto_job_submit(crypto_job_fn fn, crypto_job_fn done, void *arg)
 	return 0;
 #else
 	if (nworkers <= 0) {
-		fn(arg);
-		if (done)
-			done(arg);
-		return 0;
+		pthread_mutex_lock(&qlock);
+		if (finishing) {
+			pthread_mutex_unlock(&qlock);
+			errno = ESHUTDOWN;
+			return -1;
+		}
+		if (nworkers <= 0) {
+			pthread_mutex_unlock(&qlock);
+			fn(arg);
+			if (done)
+				done(arg);
+			return 0;
+		}
+		pthread_mutex_unlock(&qlock);
 	}
 	j = calloc(1, sizeof(*j));
 	if (j == NULL)
@@ -324,6 +346,20 @@ crypto_job_submit(crypto_job_fn fn, crypto_job_fn done, void *arg)
 	j->done = done;
 	j->arg = arg;
 	pthread_mutex_lock(&qlock);
+	if (finishing || nworkers <= 0) {
+		int shut = finishing;
+
+		pthread_mutex_unlock(&qlock);
+		free(j);
+		if (shut) {
+			errno = ESHUTDOWN;
+			return -1;
+		}
+		fn(arg);
+		if (done)
+			done(arg);
+		return 0;
+	}
 	*qtailp = j;
 	qtailp = &j->next;
 	pthread_cond_signal(&qcv);

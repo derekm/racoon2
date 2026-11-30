@@ -169,6 +169,9 @@ static int spid_data_add(uint32_t seq, const char *slid);
 #endif
 static int spid_data_add_complete(uint32_t spid, const char *slid);
 static int spid_data_del(struct spid_data *sd);
+static void spid_data_del_by_seq(uint32_t seq);
+static void spid_data_restore_triplet(uint32_t seq);
+static void spid_undo_queued(uint32_t seq);
 static int spid_data_del_by_spid(int32_t spid);
 #ifdef SPMD_DEBUG
 static int spid_data_dump(void);
@@ -989,6 +992,8 @@ int
 spmd_spd_update(struct rcf_selector *sl, struct rcpfk_msg *rc, int urgent)
 {
 	int ret = 0;
+	int bound_new = 0;
+	int bound_reused = 0;
 	struct task *t = NULL;
 #ifdef __linux__
 	int need_fwd=0;
@@ -1075,6 +1080,10 @@ retry:
 
 	}
 #endif
+	/* This attempt has not inserted or rewritten a binding yet. A
+	 * Linux FWD retry must not undo the primary. */
+	bound_new = 0;
+	bound_reused = 0;
 	rc->seq = pfkey_seq_next();
 	{
 		/* RB-03/S6: without the seq->slid binding the kernel policy
@@ -1098,12 +1107,27 @@ retry:
 			    "for selector %s; SP not installed", sidx);
 			goto bind_fail;
 		}
+		/* sret == 0 is a fresh insert: drop it if the update is not
+		 * sent. sret == 1 is either the same seq (no mutation) or
+		 * the BSD triplet arm, which cleared spid and replaced seq.
+		 * Restore that node. Do not delete it. */
+		if (sret == 0)
+			bound_new = 1;
+		else
+			bound_reused = 1;
 	}
 	rc->slid = 0; /* clear 0 */
 
 	if (urgent) {
 		ret = rcpfk_send_spdupdate(rc);
 		if (ret<0) {
+			/* Send never left. Drop the in-flight selector
+			 * binding or a later delete targets a policy the
+			 * kernel does not have. */
+			if (bound_new)
+				spid_data_del_by_seq(rc->seq);
+			else if (bound_reused)
+				spid_data_restore_triplet(rc->seq);
 			goto fin;
 		}
 		rc->flags |= PFK_FLAG_WAITREPLY;
@@ -1111,7 +1135,12 @@ retry:
 	} else {
 		t = task_alloc(0);
 		if (!t) {
-			/* rc not queued (rc->ptr stays NULL) */
+			/* rc not queued (rc->ptr stays NULL). Same rule
+			 * as the urgent send failure: no update, no binding. */
+			if (bound_new)
+				spid_data_del_by_seq(rc->seq);
+			else if (bound_reused)
+				spid_data_restore_triplet(rc->seq);
 			goto bind_fail;
 		}
 		t->fd = pfkey_sock;
@@ -1162,6 +1191,8 @@ spmd_pfkey_send_spdupdate(struct task *t)
 		return 0;
 
         ret = rcpfk_send_spdupdate(rc);
+	if (ret < 0)
+		spid_undo_queued(rc->seq);
         spmd_free_rcpfk_msg(rc);
 	t->msg = NULL;
 
@@ -2577,6 +2608,9 @@ spid_data_update(uint32_t seq, uint32_t spid)
 	if (sd->spid == 0) {
 		sd->spid = spid;
 		sd->seq = 0;    /* by setting zero , this sd will be never updated */
+#ifdef HAVE_SPDUPDATE_BUG
+		sd->seq_rewritten = 0;
+#endif
 	} else {
 		SPMD_PLOG(SPMD_L_INTERR, "Already bound slid(%s) to spid(%u), could not bind slid to new spid(%u)",
 			sd->slid, sd->spid, spid);
@@ -2628,6 +2662,9 @@ spid_data_add(uint32_t seq, const char *slid, struct sockaddr *sl_src, struct so
 	}
 	if (sd) {
 		SPMD_PLOG(SPMD_L_INTERR, "spid already exists");
+		sd->prev_spid = sd->spid;
+		sd->prev_seq = sd->seq;
+		sd->seq_rewritten = 1;
 		sd->spid = 0;
 		sd->seq = seq;
 		return 1;
@@ -2876,7 +2913,7 @@ spid_data_del(struct spid_data *sd)
 
 	if (sd->slid)
 		spmd_free(sd->slid);
-#ifdef HAVE_SPMDUPDATE_BUG
+#ifdef HAVE_SPDUPDATE_BUG
 	if (sd->src)
 		spmd_free(sd->src);
 	if (sd->dst)
@@ -2884,6 +2921,65 @@ spid_data_del(struct spid_data *sd)
 #endif
 	spmd_free(sd);
 	return 0;
+}
+
+/* Drop a seq binding that was inserted for an update that was never
+ * queued or sent. seq 0 is the completed-node marker, not a live seq. */
+static void
+spid_data_del_by_seq(uint32_t seq)
+{
+	struct spid_data *sd = NULL;
+
+	if (seq == 0)
+		return;
+	if (spid_data_srch_by_seq(seq, &sd) < 0 || sd == NULL)
+		return;
+	spid_data_del(sd);
+}
+
+/* Triplet reuse (HAVE_SPDUPDATE_BUG) cleared spid and replaced seq, then
+ * returned 1. Put the previous values back if that update was not sent.
+ * A same-seq return 1 did not set seq_rewritten; leave that node. */
+static void
+spid_data_restore_triplet(uint32_t seq)
+{
+#ifdef HAVE_SPDUPDATE_BUG
+	struct spid_data *sd = NULL;
+
+	if (seq == 0)
+		return;
+	if (spid_data_srch_by_seq(seq, &sd) < 0 || sd == NULL)
+		return;
+	if (!sd->seq_rewritten)
+		return;
+	sd->spid = sd->prev_spid;
+	sd->seq = sd->prev_seq;
+	sd->seq_rewritten = 0;
+#else
+	(void)seq;
+#endif
+}
+
+/* Deferred send (spmd_pfkey_send_spdupdate) has no bound_new. A node
+ * still at spid 0 for this seq was never installed. A rewritten triplet
+ * is restored, not deleted. */
+static void
+spid_undo_queued(uint32_t seq)
+{
+	struct spid_data *sd = NULL;
+
+	if (seq == 0)
+		return;
+	if (spid_data_srch_by_seq(seq, &sd) < 0 || sd == NULL)
+		return;
+#ifdef HAVE_SPDUPDATE_BUG
+	if (sd->seq_rewritten) {
+		spid_data_restore_triplet(seq);
+		return;
+	}
+#endif
+	if (sd->spid == 0)
+		spid_data_del(sd);
 }
 
 /*
