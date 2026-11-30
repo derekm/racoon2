@@ -126,8 +126,17 @@ run(int required, const char *dir)
 	if (required) {
 		ck(rcpfk_send_add(&rc) == -1 && rc.eno != 0,
 		    "HUS-01 required: vanished consumer fails the add");
+		/* Linux returns ECONNREFUSED for a connected unix datagram
+		 * whose peer closed. FreeBSD and NetBSD return ECONNRESET.
+		 * ENOENT, ENOTCONN and EPIPE are the other peer-gone codes.
+		 * Print the errno so a new one is visible in the CI log. */
+		if (!(rc.eno == ECONNREFUSED || rc.eno == ENOENT ||
+		    rc.eno == ENOTCONN || rc.eno == EPIPE ||
+		    rc.eno == ECONNRESET))
+			printf("HUS-01 send errno %d\n", rc.eno);
 		ck(rc.eno == ECONNREFUSED || rc.eno == ENOENT ||
-		    rc.eno == ENOTCONN || rc.eno == EPIPE,
+		    rc.eno == ENOTCONN || rc.eno == EPIPE ||
+		    rc.eno == ECONNRESET,
 		    "HUS-01 required: send errno preserved");
 		ck(!pending(rc.so),
 		    "HUS-01 required: no loopback completion for it");
