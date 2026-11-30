@@ -350,6 +350,7 @@ static int rcf_fix_pklist (struct cf_list *, struct rc_pklist **, int);
 static void rcf_clean_pklist (struct rc_pklist *);
 static struct rc_pklist *rcf_deepcopy_pklist (struct rc_pklist *);
 static int rcf_fix_string (struct cf_list *, rc_vchar_t **);
+static int rcf_fix_string_replace (struct cf_list *, rc_vchar_t **);
 static int rcf_fix_value (struct cf_list *, rc_type *);
 static int rcf_fix_boolean (struct cf_list *, rc_type *);
 static int rcf_fix_number (struct cf_list *, int *);
@@ -887,7 +888,7 @@ rcf_fix_if_spmd_passwd(struct cf_list *head, void *dst0)
 		return -1;
 	}
 
-	if (rcf_fix_string(head->nextp, &dst->spmd_if_passwd))
+	if (rcf_fix_string_replace(head->nextp, &dst->spmd_if_passwd))
 		return -1;
 
 	return 0;
@@ -1205,7 +1206,7 @@ rcf_fix_selector_index(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_SELECTOR_INDEX))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->sl_index))
+	if (rcf_fix_string_replace(head->nextp, &dst->sl_index))
 		return -1;
 
 	return 0;
@@ -1247,7 +1248,7 @@ rcf_fix_logfile(struct cf_list *head, void *dst0)
 			return -1;
 		}
 	}
-	if (rcf_fix_string(head->nextp, &dst->plog->logfile))
+	if (rcf_fix_string_replace(head->nextp, &dst->plog->logfile))
 		return -1;
 
 	return 0;
@@ -1714,7 +1715,7 @@ rcf_fix_my_gssapi_id(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_MY_GSSAPI_ID))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->my_gssapi_id))
+	if (rcf_fix_string_replace(head->nextp, &dst->my_gssapi_id))
 		return -1;
 
 	return 0;
@@ -1953,7 +1954,7 @@ rcf_fix_ppk_id(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_PPK_ID))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->ppk_id))
+	if (rcf_fix_string_replace(head->nextp, &dst->ppk_id))
 		return -1;
 
 	return 0;
@@ -2019,7 +2020,7 @@ rcf_fix_my_principal(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_MY_PRINCIPAL))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->my_principal))
+	if (rcf_fix_string_replace(head->nextp, &dst->my_principal))
 		return -1;
 
 	return 0;
@@ -2032,7 +2033,7 @@ rcf_fix_peers_principal(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_PEERS_PRINCIPAL))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->peers_principal))
+	if (rcf_fix_string_replace(head->nextp, &dst->peers_principal))
 		return -1;
 
 	return 0;
@@ -2084,7 +2085,7 @@ rcf_fix_pre_shared_key(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_PRE_SHARED_KEY))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->pre_shared_key))
+	if (rcf_fix_string_replace(head->nextp, &dst->pre_shared_key))
 		return -1;
 
 	return 0;
@@ -2097,7 +2098,7 @@ rcf_fix_redirect_to(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_REDIRECT_TO))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->redirect_to))
+	if (rcf_fix_string_replace(head->nextp, &dst->redirect_to))
 		return -1;
 
 	return 0;
@@ -2123,7 +2124,7 @@ rcf_fix_ca_file(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_CA_FILE))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->ca_file))
+	if (rcf_fix_string_replace(head->nextp, &dst->ca_file))
 		return -1;
 
 	return 0;
@@ -2214,7 +2215,7 @@ rcf_fix_accept_dns_domain(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_ACCEPT_DNS_DOMAIN))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->accept_dns_domain))
+	if (rcf_fix_string_replace(head->nextp, &dst->accept_dns_domain))
 		return -1;
 
 	return 0;
@@ -2323,7 +2324,7 @@ rcf_fix_radius_server(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_RADIUS_SERVER))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->radius_server))
+	if (rcf_fix_string_replace(head->nextp, &dst->radius_server))
 		return -1;
 
 	return 0;
@@ -2362,7 +2363,7 @@ rcf_fix_session_resume_key(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_SESSION_RESUME_TICKET_KEY))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->session_resume_ticket_key))
+	if (rcf_fix_string_replace(head->nextp, &dst->session_resume_ticket_key))
 		return -1;
 
 	return 0;
@@ -2388,7 +2389,7 @@ rcf_fix_radius_secret_file(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_RADIUS_SECRET_FILE))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->radius_secret_file))
+	if (rcf_fix_string_replace(head->nextp, &dst->radius_secret_file))
 		return -1;
 
 	return 0;
@@ -2506,7 +2507,7 @@ rcf_fix_use_addresspool(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_ADDRESSPOOL))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->addresspool))
+	if (rcf_fix_string_replace(head->nextp, &dst->addresspool))
 		return -1;
 	return 0;
 }
@@ -2566,7 +2567,7 @@ rcf_fix_application_version(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_APPLICATION_VERSION))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->application_version))
+	if (rcf_fix_string_replace(head->nextp, &dst->application_version))
 		return -1;
 	return 0;
 }
@@ -2578,7 +2579,7 @@ rcf_fix_dns_domain(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_DNS_DOMAIN))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->dns_domain))
+	if (rcf_fix_string_replace(head->nextp, &dst->dns_domain))
 		return -1;
 	return 0;
 }
@@ -2590,7 +2591,7 @@ rcf_fix_dnssec_ta(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_DNSSEC_TA))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->dnssec_ta))
+	if (rcf_fix_string_replace(head->nextp, &dst->dnssec_ta))
 		return -1;
 	return 0;
 }
@@ -2918,7 +2919,7 @@ rcf_fix_tagged(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_TAGGED))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->tagged))
+	if (rcf_fix_string_replace(head->nextp, &dst->tagged))
 		return -1;
 
 	return 0;
@@ -3056,7 +3057,7 @@ rcf_fix_remote_index(struct cf_list *head, void *dst0)
 
 	if (rcf_check_cfd(head, CFD_REMOTE_INDEX))
 		return -1;
-	if (rcf_fix_string(head->nextp, &dst->rm_index))
+	if (rcf_fix_string_replace(head->nextp, &dst->rm_index))
 		return -1;
 
 	return 0;
@@ -4861,8 +4862,6 @@ rcf_fix_string(struct cf_list *n, rc_vchar_t **dst)
 		    "at %d in %s\n", n->lineno, n->file);
 		return -1;
 	}
-	rc_vfree(*dst);
-	*dst = NULL;
 	if (((*dst) = rc_str2vmem(str)) == NULL) {
 		plog(PLOG_CRITICAL, PLOGLOC, NULL,
 		    "no memory at %d in %s\n", n->lineno, n->file);
@@ -4872,6 +4871,16 @@ rcf_fix_string(struct cf_list *n, rc_vchar_t **dst)
 	rc_free(str);
 
 	return 0;
+}
+
+/* *dst is an owned field (NULL or a live string). A repeated directive
+ * replaces it. Do not call this with an uninitialized local. */
+static int
+rcf_fix_string_replace(struct cf_list *n, rc_vchar_t **dst)
+{
+	rc_vfree(*dst);
+	*dst = NULL;
+	return rcf_fix_string(n, dst);
 }
 
 /*
