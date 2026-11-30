@@ -759,6 +759,18 @@ remote
 		signature hash algorithms this side accepts.  A peer that does
 		not support 16431 ignores it.
 
+	sig_hash_rsa_pss (on|off) ;
+		It is valid for the ikev2 directive.
+		RFC 7427.  When on, an RSA method-14 (Digital Signature)
+		AUTH is RSASSA-PSS (id-RSASSA-PSS, salt length = hash
+		length) instead of RSASSA-PKCS1-v1_5.  It does not
+		change ECDSA or EdDSA, and it does not apply to method 1
+		(that path stays PKCS#1 v1.5 / SHA-1, and is still
+		refused when allow_nsa_deprecated is off).  The hash IDs
+		themselves are not configurable: SHA-256, SHA-384,
+		SHA-512, strongest mutual match.
+		default is off.
+
 	addke_required (on|off) ;
 		It is valid for the ikev2 directive.
 		It is the RFC 9370 Additional Key Exchange (ADDKE) downgrade
