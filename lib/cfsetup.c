@@ -4402,6 +4402,12 @@ rcf_fix_addrlist(struct cf_list *head, struct rc_addrlist **dst,
 		plog(PLOG_INTERR, PLOGLOC, NULL, "null pointer was passed.\n");
 		return -1;
 	}
+	if (*dst) {
+		plog(PLOG_INTWARN, PLOGLOC, NULL,
+		    "address list already defined "
+		    "at %d in %s\n", head->lineno, head->file);
+		return -1;
+	}
 	lastap = &new_head;
 	for (n = head; n; n = n->nexts) {
 		if (n->type == CFT_STRING) {
