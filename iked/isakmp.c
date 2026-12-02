@@ -1716,7 +1716,13 @@ isakmp_initiate_cont(void *tag, const char *selector_index)
 			   selector_index);
 		goto fail;
 	}
-	assert(policy->rm_index);
+	if (!policy->rm_index) {
+		isakmp_log(0, req->src, req->dst, 0,
+			   PLOG_INTERR, PLOGLOC,
+			   "selector (index %s) policy has no remote_index\n",
+			   selector_index);
+		goto fail;
+	}
 	if (rcf_get_remotebyindex(policy->rm_index, &rm_info)) {
 		isakmp_log(0, req->src, req->dst, 0,
 			   PLOG_INTERR, PLOGLOC,

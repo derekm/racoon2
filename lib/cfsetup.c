@@ -2973,6 +2973,8 @@ rcf_fix_policy(rc_vchar_t *pl_index, struct rcf_policy **dst0)
 	new->initial_child_ke = RCT_ICKE_OFF;
 	for (n = head->nextp; n; n = n->nexts)
 		RCF_CALL_TDF(n, new);
+	if (*dst0)
+		rcf_clean_policy(*dst0);
 	*dst0 = new;
 
 	return 0;

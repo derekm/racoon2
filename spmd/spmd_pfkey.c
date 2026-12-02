@@ -354,20 +354,18 @@ spmd_pfkey_init(void)
 
 		/* if the remote uses an addresspool don't add to spd now
 		   XXX IKEv1 address pool? */
-		struct rcf_remote *rm;
-		rcf_get_remotebyindex(sl->pl->rm_index, &rm);
+		struct rcf_remote *rm = NULL;
 
-		if (rm) {
-			if (rm->ikev2 && rm->ikev2->addresspool) {
-				spd_add_skip=1;
-			}
-		} else {
-			if (rcf_default_head &&
-			    rcf_default_head->remote &&
-			    rcf_default_head->remote->ikev2 &&
-			    rcf_default_head->remote->ikev2->addresspool) {
-				spd_add_skip=1;
-			}
+		if (sl->pl && sl->pl->rm_index &&
+		    rcf_get_remotebyindex(sl->pl->rm_index, &rm) == 0 && rm) {
+			if (rm->ikev2 && rm->ikev2->addresspool)
+				spd_add_skip = 1;
+			rcf_free_remote(rm);
+		} else if (rcf_default_head &&
+		    rcf_default_head->remote &&
+		    rcf_default_head->remote->ikev2 &&
+		    rcf_default_head->remote->ikev2->addresspool) {
+			spd_add_skip = 1;
 		}
 
 		if (spd_add_skip) {
